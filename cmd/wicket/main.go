@@ -290,11 +290,17 @@ func cmdUnlock() {
 	fmt.Fprintf(os.Stderr, "wicket: daemon unlocked (%d providers loaded)\n", resp.ProvidersLoaded)
 }
 
-// cmdReload asks the daemon to re-read every configured provider's
-// credential(s) from coffer and rebuild the provider registry in place --
-// no daemon restart, no socket drop, no other client losing its connection.
-// This is the fix for the case `wicket unlock` doesn't cover: use it after
-// `coffer set` rotates a value that wicket already has a provider for.
+// cmdReload asks the daemon to re-read config.yaml and every configured
+// provider's credential(s) from coffer, and rebuild the provider registry in
+// place -- no daemon restart, no socket drop, no other client losing its
+// connection. Use it after `coffer set` rotates a value, and after a config
+// change (a provider or scope added, removed or edited): both apply live.
+// Only top-level settings (socket path, allowed binaries, audit log...) still
+// need a restart, and the daemon logs a warning naming them.
+//
+// It prints what the config change did, including scopes added to or removed
+// from an existing provider, or says plainly that no provider config changed
+// (so a render that never reached config.yaml is visible, not silent).
 //
 // Reload requires the daemon to be unlocked. If it's locked, this fails
 // with exit code 2 (same as a locked `get`); run `wicket unlock` first.
@@ -322,9 +328,51 @@ func cmdReload() {
 	if len(resp.ProvidersRemoved) > 0 {
 		fmt.Fprintf(os.Stderr, "wicket: removed: %s\n", strings.Join(resp.ProvidersRemoved, ", "))
 	}
+	for _, name := range resp.ProvidersChanged {
+		fmt.Fprintf(os.Stderr, "wicket: changed: %s%s\n", name, scopeChangeSummary(resp.ScopesAdded[name], resp.ScopesRemoved[name], resp.ScopesEdited[name]))
+	}
 	if len(resp.ProvidersSkipped) > 0 {
 		fmt.Fprintf(os.Stderr, "wicket: skipped, credential not in coffer: %s\n", strings.Join(resp.ProvidersSkipped, ", "))
 	}
+	if line := noChangeLine(&resp); line != "" {
+		fmt.Fprintf(os.Stderr, "wicket: %s\n", line)
+	}
+}
+
+// noChangeLine returns the closing line when the reload reported no provider
+// added, removed or changed. It only claims "no changes" when the daemon said
+// it compared configs (config_diff); an older daemon, such as one still
+// running after `make install` swapped the binary but before the restart,
+// never sends that field, and a real scope edit must not then be reported as
+// "no changes".
+func noChangeLine(resp *protocol.ReloadResponse) string {
+	if len(resp.ProvidersAdded) > 0 || len(resp.ProvidersRemoved) > 0 || len(resp.ProvidersChanged) > 0 {
+		return ""
+	}
+	if !resp.ConfigDiff {
+		return "the running daemon does not report config changes (it predates this binary; restart it to get change reporting)"
+	}
+	return "no provider config changes since the last load (credentials re-read)"
+}
+
+// scopeChangeSummary renders " (scopes +a -b ~c)" for a changed provider
+// (+ added, - removed, ~ same name with an edited definition), or
+// " (settings)" when no scope changed (some other provider field did).
+func scopeChangeSummary(added, removed, edited []string) string {
+	var parts []string
+	for _, s := range added {
+		parts = append(parts, "+"+s)
+	}
+	for _, s := range removed {
+		parts = append(parts, "-"+s)
+	}
+	for _, s := range edited {
+		parts = append(parts, "~"+s)
+	}
+	if len(parts) == 0 {
+		return " (settings)"
+	}
+	return " (scopes " + strings.Join(parts, " ") + ")"
 }
 
 // cmdAudit shows recent audit log entries.
