@@ -131,6 +131,17 @@ func TestHandleRetire(t *testing.T) {
 	if ret, _ := raw["retired"].([]any); len(ret) != 1 {
 		t.Fatalf("retired = %v, want one", raw["retired"])
 	}
+	// The audit entry names the consumer and the retired token ids (ids
+	// only, never values).
+	if es, err := d.auditor.ReadLast(1); err != nil || len(es) != 1 || es[0].Action != "retire" ||
+		es[0].Consumer != "gh:o/r" || len(es[0].TokenIDs) != 1 || es[0].TokenIDs[0] != "id-1" {
+		t.Fatalf("retire audit = %+v (err %v), want consumer gh:o/r and token_ids [id-1]", es, err)
+	}
+	// A malformed caller-supplied consumer is not written to the audit log.
+	callHandleRetire(t, d, "plain", "s", "bad consumer\nforged")
+	if es, _ := d.auditor.ReadLast(1); len(es) != 1 || es[0].Success || es[0].Consumer != "" {
+		t.Fatalf("failed retire audit = %+v, want no consumer recorded", es)
+	}
 	if raw := callHandleRetire(t, d, "cf", "deploy", ""); raw["code"] != protocol.ErrInvalidRequest {
 		t.Errorf("missing consumer: %v, want INVALID_REQUEST", raw)
 	}

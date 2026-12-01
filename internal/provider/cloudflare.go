@@ -102,8 +102,11 @@ type Cloudflare struct {
 	ledger *Ledger
 	// now is the clock; overridable in tests.
 	now func() time.Time
-	// llMu serializes long-lived mints and retires on this provider, so two
-	// concurrent mints cannot interleave with a retire (review D3).
+	// llMu is the long-lived lock used only when there is no ledger. With a
+	// ledger, llLock returns the ledger's per-provider-name lock instead, so
+	// it outlives this instance: after a config reload the old instance's
+	// in-flight groom and the new instance's mints still share one lock. See
+	// llLock.
 	llMu sync.Mutex
 }
 
@@ -127,6 +130,19 @@ func NewCloudflare(name, metaToken string, ttl time.Duration, config CloudflareC
 		client:    &http.Client{Timeout: 30 * time.Second},
 		healthy:   metaToken != "",
 	}
+}
+
+// llLock returns the lock that serializes long-lived mints, retires and
+// grooms for this provider name, so two concurrent mints cannot interleave
+// with a retire (review D3), and a groom cannot read the ledger after a mint
+// recorded inside its list-then-read window and drop that entry as "already
+// gone". It is keyed by provider name on the shared ledger, not held per
+// instance, so a reload does not reopen that window.
+func (c *Cloudflare) llLock(ledger *Ledger) *sync.Mutex {
+	if ledger == nil {
+		return &c.llMu
+	}
+	return ledger.ProviderLock(c.name)
 }
 
 // SetLedger attaches the long-lived token ledger. Without one, the provider
@@ -208,8 +224,9 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 			return nil, fmt.Errorf("a long-lived token must name the one consumer it is for: --consumer <name> "+
 				"(e.g. gh:OWNER/REPO, worker:NAME; letters, digits and ._:/@+- only, max 128), got %q", consumer)
 		}
-		c.llMu.Lock()
-		defer c.llMu.Unlock()
+		ll := c.llLock(ledger)
+		ll.Lock()
+		defer ll.Unlock()
 		if ledger == nil {
 			return nil, fmt.Errorf("provider %q has no long-lived token ledger; refusing to mint an untracked %s token", c.name, ttl)
 		}
@@ -248,6 +265,14 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 	// The daemon also grooms on a timer (see Groom), so this is the backstop.
 	value, id, err := c.mintToken(ctx, metaToken, bodyJSON)
 	if err != nil {
+		if !longLived {
+			// A long-lived mint already holds the long-lived lock; a short
+			// one takes it so this groom is serialized with mints, retires
+			// and the timer.
+			ll := c.llLock(ledger)
+			ll.Lock()
+			defer ll.Unlock()
+		}
 		pruned, gErr := c.groom(ctx, metaToken, ledger)
 		if gErr != nil {
 			slog.Warn("cloudflare token grooming failed after a failed mint",
@@ -279,7 +304,7 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 		}
 		if lErr := ledger.Record(LedgerEntry{
 			Provider: c.name, Scope: scope, Consumer: consumer, ID: id, Name: name,
-			IssuedAt: issuedAt, ExpiresAt: expiresOn,
+			IssuedAt: issuedAt, ExpiresAt: expiresOn, RecordedAt: c.now().UTC(),
 		}); lErr != nil {
 			// An untracked long-lived token is exactly the leak this ledger
 			// closes, so do not hand it out: revoke it and fail.
@@ -348,8 +373,9 @@ func (c *Cloudflare) Retire(ctx context.Context, scope, consumer string) ([]Reti
 	if metaToken == "" {
 		return nil, errors.New("provider is closed (daemon locked?)")
 	}
-	c.llMu.Lock()
-	defer c.llMu.Unlock()
+	ll := c.llLock(ledger)
+	ll.Lock()
+	defer ll.Unlock()
 	retired, err := ledger.Retire(c.name, scope, consumer, c.now().UTC())
 	if err != nil {
 		return nil, err
@@ -364,16 +390,22 @@ func (c *Cloudflare) Retire(ctx context.Context, scope, consumer string) ([]Reti
 	if _, gErr := c.groom(ctx, metaToken, ledger); gErr != nil {
 		slog.Warn("groom after retire failed; the hourly groom will retry", "provider", c.name, "error", gErr)
 	}
-	// Whatever is still in the ledger was not revoked yet.
+	// Whatever is still in the ledger was not revoked yet. If the ledger
+	// cannot be read back, nothing is known to be revoked: report every token
+	// as retired-but-not-revoked (the hourly groom retries) rather than
+	// claiming success.
+	es, lErr := ledger.Entries(c.name)
 	remaining := map[string]bool{}
-	if es, err := ledger.Entries(c.name); err == nil {
-		for _, e := range es {
-			remaining[e.ID] = true
-		}
+	for _, e := range es {
+		remaining[e.ID] = true
+	}
+	if lErr != nil {
+		slog.Warn("ledger unreadable after retire; reporting retired tokens as not yet revoked",
+			"provider", c.name, "error", lErr)
 	}
 	out := make([]RetiredToken, 0, len(retired))
 	for _, e := range retired {
-		out = append(out, RetiredToken{ID: e.ID, Name: e.Name, Revoked: !remaining[e.ID]})
+		out = append(out, RetiredToken{ID: e.ID, Name: e.Name, Revoked: lErr == nil && !remaining[e.ID]})
 	}
 	return out, nil
 }
@@ -558,6 +590,10 @@ func (c *Cloudflare) listTokens(ctx context.Context, metaToken string) ([]cfToke
 // and revokes the long-lived tokens this daemon minted and has since
 // retired. It returns how many tokens it removed. The daemon runs it on a
 // timer and after load; GetToken also runs it after a failed mint.
+//
+// If a long-lived mint or retire holds the long-lived lock, Groom skips this
+// run (returns 0, nil) rather than queueing behind it: the timer runs again
+// within the hour, and a retire grooms on its own.
 func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 	c.mu.RLock()
 	metaToken := c.metaToken
@@ -566,6 +602,12 @@ func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 	if metaToken == "" {
 		return 0, nil // closed (locked/shut down): nothing to groom with
 	}
+	ll := c.llLock(ledger)
+	if !ll.TryLock() {
+		slog.Debug("long-lived mint or retire in progress; skipping this groom", "provider", c.name)
+		return 0, nil
+	}
+	defer ll.Unlock()
 	return c.groom(ctx, metaToken, ledger)
 }
 
@@ -591,7 +633,11 @@ func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 // the ledger recorded. A token wicket did not mint is never in the ledger; the
 // root minter is never named "wicket-" and never in the ledger. Tokens a ledger
 // entry no longer matches live (deleted by hand, expired) are dropped from the
-// ledger, but only when the token list was complete.
+// ledger, but only when the token list was complete AND the entry was issued
+// and recorded more than groomGracePeriod ago: an entry recorded after the
+// list was taken (a mint racing this sweep) is legitimately absent from it,
+// and dropping it would leave a pushed token untracked. Callers hold the
+// long-lived lock (llLock), so this is a second line of defence.
 //
 // A delete failure is logged and skipped rather than aborting the sweep: one
 // stubborn token must not prevent reclaiming the rest.
@@ -644,7 +690,7 @@ func (c *Cloudflare) groom(ctx context.Context, metaToken string, ledger *Ledger
 		}
 		t, ok := live[e.ID]
 		if !ok {
-			if complete {
+			if complete && !recentlyLedgered(e, now) {
 				drop = append(drop, e.ID) // already gone (revoked by hand, or expired and reaped)
 			}
 			continue
@@ -701,6 +747,18 @@ func warnUnretired(providerName string, entries []LedgerEntry, dropped []string,
 				"provider", providerName, "scope", k.scope, "consumer", k.consumer, "tokens", n)
 		}
 	}
+}
+
+// recentlyLedgered reports whether e was issued or recorded within
+// groomGracePeriod of now (or after it, under clock skew). RecordedAt matters
+// because IssuedAt is taken before the mint and its retry, which can be
+// longer ago than the grace period by the time the entry is written.
+func recentlyLedgered(e LedgerEntry, now time.Time) bool {
+	latest := e.IssuedAt
+	if e.RecordedAt.After(latest) {
+		latest = e.RecordedAt
+	}
+	return !latest.Before(now.Add(-groomGracePeriod))
 }
 
 // groomGracePeriod keeps a just-minted token from being reaped by a concurrent

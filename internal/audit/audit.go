@@ -27,6 +27,11 @@ type Entry struct {
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 	Success      bool       `json:"success"`
 	Error        string     `json:"error,omitempty"`
+	// Consumer and TokenIDs are set on long-lived token actions (retire):
+	// the named consumer and the Cloudflare ids of the tokens acted on.
+	// Ids and names only, never token values.
+	Consumer string   `json:"consumer,omitempty"`
+	TokenIDs []string `json:"token_ids,omitempty"`
 }
 
 // Logger writes audit entries as newline-delimited JSON to an append-only file.

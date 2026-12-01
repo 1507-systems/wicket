@@ -604,6 +604,12 @@ func cmdAudit() {
 			entry.CallerUID,
 			entry.TokenType,
 		)
+		if entry.Consumer != "" {
+			fmt.Fprintf(os.Stderr, " consumer=%q", entry.Consumer)
+		}
+		if len(entry.TokenIDs) > 0 {
+			fmt.Fprintf(os.Stderr, " token_ids=%q", strings.Join(entry.TokenIDs, ","))
+		}
 		if entry.Error != "" {
 			fmt.Fprintf(os.Stderr, " error=%s", entry.Error)
 		}
