@@ -37,6 +37,12 @@ type fakeCF struct {
 	// onList, when set, runs after the list response is built, i.e. inside
 	// a groom's list-then-read-ledger window.
 	onList func()
+	// verifyID is what /user/tokens/verify reports as the root token's id
+	// ("" makes verify fail).
+	verifyID string
+	// failList makes the list return 500; ignoreDelete accepts a delete
+	// without removing the token.
+	failList, ignoreDelete bool
 }
 
 func (f *fakeCF) handler() http.Handler {
@@ -44,6 +50,10 @@ func (f *fakeCF) handler() http.Handler {
 	mux.HandleFunc("/user/tokens", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.Method == http.MethodGet && f.failList {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		if r.Method == http.MethodGet {
 			total := len(f.live)
 			if f.partial {
@@ -77,10 +87,28 @@ func (f *fakeCF) handler() http.Handler {
 		}
 		fmt.Fprintf(w, `{"success":true,"result":{"id":%q,"value":"secret-%d"}}`, id, f.next)
 	})
+	mux.HandleFunc("/user/tokens/verify", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if f.verifyID == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"success":false}`)
+			return
+		}
+		fmt.Fprintf(w, `{"success":true,"result":{"id":%q,"status":"active"}}`, f.verifyID)
+	})
 	mux.HandleFunc("/user/tokens/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if r.Method != http.MethodDelete {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		id := strings.TrimPrefix(r.URL.Path, "/user/tokens/")
+		if f.ignoreDelete {
+			fmt.Fprint(w, `{"success":true}`)
+			return
+		}
 		f.deleted = append(f.deleted, id)
 		kept := f.live[:0]
 		for _, t := range f.live {

@@ -7,7 +7,7 @@ import "time"
 
 // Request represents a client request sent over the Unix socket.
 type Request struct {
-	Action   string         `json:"action"`             // "get", "status", "providers", "audit", "lock", "unlock", "reload", "retire", "tokens"
+	Action   string         `json:"action"`             // "get", "status", "providers", "audit", "lock", "unlock", "reload", "retire", "revoke", "tokens"
 	Provider string         `json:"provider,omitempty"` // required for "get"
 	Scope    string         `json:"scope,omitempty"`    // required for "get"
 	Options  map[string]any `json:"options,omitempty"`  // provider-specific overrides
@@ -20,6 +20,20 @@ type Response struct {
 	Provider  string     `json:"provider,omitempty"`
 	Scope     string     `json:"scope,omitempty"`
 	Type      string     `json:"type,omitempty"` // "short-lived" or "passthrough"
+}
+
+// RevokeRequestID and RevokeRequestName are the Options keys for "revoke":
+// the Cloudflare token id and its exact current name.
+const (
+	RevokeRequestID   = "id"
+	RevokeRequestName = "name"
+)
+
+// RevokeResponse is returned by a successful "revoke".
+type RevokeResponse struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Revoked bool   `json:"revoked"`
 }
 
 // RetireRequestConsumer is the Options key naming the consumer for "retire".

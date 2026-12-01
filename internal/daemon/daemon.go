@@ -69,6 +69,12 @@ type retirer interface {
 	Retire(ctx context.Context, scope, consumer string) ([]provider.RetiredToken, error)
 }
 
+// revoker is implemented by providers that can revoke one of their root
+// credential's tokens by id (Cloudflare).
+type revoker interface {
+	RevokeByID(ctx context.Context, id, name string) error
+}
+
 // LedgerFileName is the long-lived Cloudflare token ledger, kept next to the
 // audit log. It holds token ids and names only, never token values.
 const LedgerFileName = "cloudflare-long-lived.json"
@@ -646,6 +652,8 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 		d.handleReload(conn)
 	case "retire":
 		d.handleRetire(conn, &req, peer)
+	case "revoke":
+		d.handleRevoke(conn, &req, peer)
 	case "tokens":
 		d.handleTokens(conn, &req, peer)
 	default:
@@ -963,6 +971,62 @@ func (d *Daemon) handleRetire(conn net.Conn, req *protocol.Request, peer *PeerIn
 		Consumer: auditConsumer, TokenIDs: ids,
 	})
 	writeJSON(conn, resp)
+}
+
+// handleRevoke revokes one Cloudflare token by id and exact name, for tokens
+// that predate the long-lived ledger, once the operator has proven they have
+// no consumers. The provider's guards refuse the minter and any token with an
+// "API Tokens" permission, ledgered tokens that are not retired or still in
+// their retire grace, and tokens used or issued in the last 24h. Audited like a retire
+// (token id only, never a value).
+func (d *Daemon) handleRevoke(conn net.Conn, req *protocol.Request, peer *PeerInfo) {
+	id, _ := req.Options[protocol.RevokeRequestID].(string)
+	name, _ := req.Options[protocol.RevokeRequestName].(string)
+	// The id is caller-supplied: only a well-formed one goes in the audit log.
+	var auditIDs []string
+	if provider.ValidTokenID(id) {
+		auditIDs = []string{id}
+	}
+	fail := func(code, msg string) {
+		d.auditor.Log(audit.Entry{
+			Timestamp: time.Now().UTC(), Action: "revoke", Provider: req.Provider,
+			CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary,
+			Success: false, Error: msg, TokenIDs: auditIDs,
+		})
+		writeJSON(conn, protocol.ErrorResponse{Error: msg, Code: code})
+	}
+	if d.locked.Load() {
+		fail(protocol.ErrLocked, "daemon locked")
+		return
+	}
+	if req.Provider == "" || id == "" || name == "" {
+		fail(protocol.ErrInvalidRequest, "provider, id and name are required for 'revoke'")
+		return
+	}
+	d.pmu.RLock()
+	p, ok := d.providers[req.Provider]
+	d.pmu.RUnlock()
+	if !ok {
+		fail(protocol.ErrProviderNotFound, fmt.Sprintf("provider %q not configured", req.Provider))
+		return
+	}
+	r, ok := p.(revoker)
+	if !ok {
+		fail(protocol.ErrInvalidRequest, fmt.Sprintf("provider %q cannot revoke tokens", req.Provider))
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, 25*time.Second)
+	defer cancel()
+	if err := r.RevokeByID(ctx, id, name); err != nil {
+		fail(protocol.ErrInternalError, fmt.Sprintf("revoke refused or failed: %v", err))
+		return
+	}
+	d.auditor.Log(audit.Entry{
+		Timestamp: time.Now().UTC(), Action: "revoke", Provider: req.Provider,
+		CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary, Success: true,
+		TokenIDs: auditIDs,
+	})
+	writeJSON(conn, protocol.RevokeResponse{ID: id, Name: name, Revoked: true})
 }
 
 // tokenLister is implemented by providers that can list their root
