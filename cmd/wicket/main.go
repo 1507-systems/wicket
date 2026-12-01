@@ -85,6 +85,10 @@ Usage:
   wicket stop                       Stop the running daemon
   wicket status                     Show daemon status
   wicket get <provider>/<scope>     Request a scoped token (token printed to stdout)
+      [--ttl D]                     ...with a TTL shorter than the provider default
+      [--long-lived]                ...minting a long-lived (>24h, max 90d) Cloudflare
+                                    token for a standing secret; supersedes this host's
+                                    previous one for the scope (revoked after 24h)
   wicket lock                       Immediately lock the daemon
   wicket unlock                     Unlock the daemon (re-reads coffer if it was locked)
   wicket reload                     Re-read config.yaml + coffer in place (requires unlocked)
@@ -191,13 +195,14 @@ func cmdStop() {
 
 // cmdGet requests a token from the daemon and prints it to stdout.
 func cmdGet() {
-	if len(os.Args) < 3 {
-		fatal("usage: wicket get <provider>/<scope>")
+	target, opts, err := parseGetArgs(os.Args[2:])
+	if err != nil {
+		fatal("%v", err)
 	}
 
-	parts := strings.SplitN(os.Args[2], "/", 2)
+	parts := strings.SplitN(target, "/", 2)
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-		fatal("invalid format: expected <provider>/<scope>, got %q", os.Args[2])
+		fatal("invalid format: expected <provider>/<scope>, got %q", target)
 	}
 
 	providerName := parts[0]
@@ -208,6 +213,7 @@ func cmdGet() {
 		Action:   "get",
 		Provider: providerName,
 		Scope:    scope,
+		Options:  opts,
 	})
 	if err != nil {
 		// Check if it's a LOCKED error for exit code 2
@@ -225,6 +231,53 @@ func cmdGet() {
 
 	// Print ONLY the token to stdout (for $() capture)
 	fmt.Print(resp.Token)
+}
+
+// parseGetArgs parses `get [--long-lived] [--ttl DURATION] <provider>/<scope>`
+// (flags in any position). It returns the target and the request options, nil
+// when no flag was given so the request stays cacheable.
+//
+//	--long-lived  authorize minting a long-lived (>24h) Cloudflare token for a
+//	              standing secret; it supersedes the previous one this host
+//	              minted for the scope, which the daemon revokes after a grace
+//	              period. Without it, long-TTL scopes refuse to mint.
+//	--ttl D       ask for a shorter TTL than the provider default.
+func parseGetArgs(args []string) (string, map[string]any, error) {
+	const usage = "usage: wicket get [--long-lived] [--ttl DURATION] <provider>/<scope>"
+	var target string
+	var opts map[string]any
+	set := func(k string, v any) {
+		if opts == nil {
+			opts = map[string]any{}
+		}
+		opts[k] = v
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--long-lived":
+			set("long_lived", true)
+		case a == "--ttl":
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("--ttl requires a duration (e.g. 15m)\n%s", usage)
+			}
+			set("ttl", args[i+1])
+			i++
+		case strings.HasPrefix(a, "--ttl="):
+			set("ttl", strings.TrimPrefix(a, "--ttl="))
+		case strings.HasPrefix(a, "-"):
+			return "", nil, fmt.Errorf("unknown flag %q\n%s", a, usage)
+		default:
+			if target != "" {
+				return "", nil, fmt.Errorf("more than one <provider>/<scope> given\n%s", usage)
+			}
+			target = a
+		}
+	}
+	if target == "" {
+		return "", nil, fmt.Errorf("%s", usage)
+	}
+	return target, opts, nil
 }
 
 // cmdStatus shows the daemon's current status.

@@ -1,6 +1,17 @@
 <!-- summary: Local credential broker daemon — exchanges root secrets from Coffer for short-lived scoped tokens via Unix socket. -->
 # Wicket -- Project Log
 
+## 2026-12-01
+
+### Long-lived Cloudflare tokens: opt-in, 90-day cap, ledger, superseded ones revoked
+
+- Problem: four providers (`cloudflare-acme`, `-drift-guard`, `-hk-ci`, `-ci`) had `default_ttl: 8760h`. The token cache is in memory only, so any get after a restart, lock or config reload minted a new year-long token and the old one was never revoked; grooming only removed EXPIRED tokens and only after a failed mint. Audit logs showed 38 year-long wicket tokens (Verve 28, Wiles 10) against the ~50 cap; count 43/50 on 2026-12-01. Most recent mints were ad-hoc agent reads using `cloudflare-drift-guard/workers-read` (Cortex ext:reference_cf_api_token_cap_exhaustion, recurrence_root_cause_2026-12-01).
+- A get on a scope whose TTL is over 24h is now refused unless the request carries `long_lived: true` (`wicket get --long-lived`). `--ttl` (new CLI flag) can shorten it to an ordinary token.
+- `default_ttl` is clamped to 90 days.
+- Long-lived mints are recorded (ids and names only) in `~/.config/wicket/cloudflare-long-lived.json`; a new one supersedes the previous one for that provider/scope, and the groom revokes it after 24h. Fail closed: no ledger, unreadable ledger, failed write or missing token id means no long-lived token is handed out.
+- Grooming now runs 1 minute after the daemon is ready and hourly, not only after a failed mint.
+- The ~38 pre-existing year-long tokens are NOT in any ledger and are never touched automatically: revoking them is an operator decision with per-token consumer proof.
+
 ## 2026-11-30
 
 ### `wicket reload` reports scope and setting changes (issue 204d4ea2)

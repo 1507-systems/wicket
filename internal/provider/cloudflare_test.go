@@ -94,9 +94,9 @@ func TestGroomOnlyDeletesExpiredWicketTokens(t *testing.T) {
 	})
 
 	c, _ := newCloudflareAgainst(t, mux)
-	pruned, err := c.groomExpiredTokens(context.Background(), "meta-token")
+	pruned, err := c.Groom(context.Background())
 	if err != nil {
-		t.Fatalf("groomExpiredTokens: %v", err)
+		t.Fatalf("Groom: %v", err)
 	}
 	if pruned != 1 {
 		t.Errorf("pruned = %d, want 1", pruned)
@@ -232,9 +232,9 @@ func TestGroomReapsTimeExpiredGhost(t *testing.T) {
 
 	c, _ := newCloudflareAgainst(t, mux)
 
-	pruned, err := c.groomExpiredTokens(context.Background(), "meta-token")
+	pruned, err := c.Groom(context.Background())
 	if err != nil {
-		t.Fatalf("groomExpiredTokens: %v", err)
+		t.Fatalf("Groom: %v", err)
 	}
 	if pruned != 1 {
 		t.Errorf("pruned = %d, want 1", pruned)

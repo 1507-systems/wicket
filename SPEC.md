@@ -393,6 +393,8 @@ wicket reload                         # Re-read config.yaml + coffer in place: p
 
 wicket get <provider>/<scope>         # Request a token (prints to stdout)
 wicket get cloudflare/dns             # Short-lived Cloudflare DNS token
+wicket get --ttl 5m cloudflare/dns    # Shorter than the provider default (never longer)
+wicket get --long-lived cloudflare-ci/deploy  # Long-lived (>24h) Cloudflare token for a standing secret (see below)
 wicket get github/repos               # GitHub App installation token
 wicket get tailscale/api              # Tailscale OAuth access token
 wicket get zoho/crm                   # Zoho OAuth access token
@@ -471,8 +473,29 @@ type Token struct {
 | Root credential | API token with "Create Additional Tokens" permission |
 | Token exchange | `POST https://api.cloudflare.com/client/v4/user/tokens` |
 | Token body | Policies array with permission groups + resource scoping, `expires_on` field |
-| Default TTL | 15 minutes |
-| Cleanup | Created tokens auto-expire; optionally DELETE on daemon shutdown |
+| Default TTL | 15 minutes; `default_ttl` per provider, clamped to 90 days (2160h) |
+| Cleanup | Hourly groom (and after a failed mint): deletes dead `wicket-*` tokens and revokes superseded long-lived tokens recorded in the ledger |
+
+**Long-lived tokens (TTL over 24h).** These exist only for consumers that cannot
+reach wicket (GitHub Actions secrets, Worker secrets, Caddy ACME), so:
+
+- A plain `wicket get` on such a scope is refused. Minting needs
+  `wicket get --long-lived <provider>/<scope>` (request option `long_lived: true`).
+  `--ttl 24h` or less on the same scope gives an ordinary short token without the flag.
+  Before this (2026-12-01) every get after a daemon restart minted a new year-long
+  token and none was ever revoked: 38 of them sat against Cloudflare's ~50-token cap.
+- No TTL exceeds 90 days, whatever `default_ttl` says (operator directive
+  2026-11-30: no year-long wicket tokens except the root minter).
+- Each one is recorded in `cloudflare-long-lived.json` next to the audit log
+  (provider, scope, token id, name, issued/expiry; never the value, mode 0600).
+  Minting a new one for the same provider/scope marks the previous one
+  superseded; the groom revokes it 24h later, after the caller has pushed the
+  new value to its consumer. If the ledger cannot be read or written, the mint
+  is refused (an unrecordable token is revoked at once).
+- The groom only ever revokes ids in this host's ledger, only when the live
+  token still carries the `wicket-` name the ledger recorded. It never touches
+  tokens it did not mint (other hosts', pre-ledger ones, human-named ones) or
+  the root minter. Long-lived tokens are never cached in the daemon.
 
 **Scope configuration maps to Cloudflare permission groups:**
 

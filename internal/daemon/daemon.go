@@ -45,6 +45,27 @@ var ErrReloadRequiresUnlock = errors.New("daemon is locked; run 'wicket unlock' 
 // cuts that several-fold without stampeding sops/age with ~93 processes.
 const providerLoadWorkers = 4
 
+// Token grooming cadence. Grooming used to run only after a Cloudflare mint
+// failed at the account's ~50-token cap, so dead tokens piled up to the cap
+// before anything reclaimed them, and superseded long-lived tokens were never
+// reclaimed at all. Now every provider that can groom is groomed shortly after
+// the daemon is ready and then on this interval.
+const (
+	groomFirstDelay = time.Minute
+	groomInterval   = time.Hour
+	groomTimeout    = 2 * time.Minute
+)
+
+// groomer is implemented by providers that can reclaim their own stale tokens
+// (Cloudflare). Groom must never touch credentials the provider did not mint.
+type groomer interface {
+	Groom(ctx context.Context) (int, error)
+}
+
+// LedgerFileName is the long-lived Cloudflare token ledger, kept next to the
+// audit log. It holds token ids and names only, never token values.
+const LedgerFileName = "cloudflare-long-lived.json"
+
 // Daemon is the main wicket daemon process. It manages the Unix socket
 // listener, provider registry, audit logging, and lifecycle (lock/unlock/stop).
 type Daemon struct {
@@ -59,6 +80,11 @@ type Daemon struct {
 	auditor   *audit.Logger
 	notifier  *notify.Notifier
 	cache     *tokenCache
+	// ledger records the long-lived Cloudflare tokens this daemon minted, so
+	// superseded ones can be revoked (see provider.Ledger).
+	ledger *provider.Ledger
+	// groomEvery overrides groomInterval (tests).
+	groomEvery time.Duration
 
 	// State tracking
 	startTime    time.Time
@@ -107,6 +133,7 @@ func New(cfg *config.Config) (*Daemon, error) {
 		auditor:   auditor,
 		notifier:  notify.NewNotifier(cfg.NtfyTopic),
 		cache:     newTokenCache(),
+		ledger:    provider.NewLedger(filepath.Join(filepath.Dir(cfg.AuditLog), LedgerFileName)),
 		startTime: time.Now(),
 		ready:     make(chan struct{}),
 		ctx:       ctx,
@@ -233,7 +260,9 @@ func (d *Daemon) initProvider(name string, pcfg config.ProviderConfig) (provider
 				AccountIDs:  scopeCfg.AccountIDs,
 			}
 		}
-		return provider.NewCloudflare(name, metaToken, pcfg.DefaultTTL.Duration, cfConfig), nil
+		cf := provider.NewCloudflare(name, metaToken, pcfg.DefaultTTL.Duration, cfConfig)
+		cf.SetLedger(d.ledger)
+		return cf, nil
 
 	case "github":
 		privateKey, err := d.coffer.Get(pcfg.PrivateKey)
@@ -434,6 +463,9 @@ func (d *Daemon) run(loadAtStartup bool) error {
 		)
 		d.markReady(nil)
 	}
+
+	// Periodic token grooming (see groomInterval).
+	go d.groomLoop()
 
 	// Accept loop
 	go func() {
@@ -787,6 +819,78 @@ func (d *Daemon) handleGet(conn net.Conn, req *protocol.Request, peer *PeerInfo)
 		Scope:     token.Scope,
 		Type:      token.Type,
 	})
+}
+
+// groomLoop grooms every groomer provider once groomFirstDelay after the
+// daemon is ready, then every groomInterval, until shutdown.
+func (d *Daemon) groomLoop() {
+	select {
+	case <-d.ready:
+	case <-d.ctx.Done():
+		return
+	}
+	if d.startupErr != nil {
+		return
+	}
+	every := d.groomEvery
+	if every <= 0 {
+		every = groomInterval
+	}
+	first := groomFirstDelay
+	if first > every {
+		first = every
+	}
+	timer := time.NewTimer(first)
+	defer timer.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		d.GroomAll()
+		timer.Reset(every)
+	}
+}
+
+// GroomAll runs Groom on every loaded provider that supports it. It does
+// nothing while the daemon is locked (credentials are zeroed then). Errors are
+// logged per provider and never stop the sweep.
+func (d *Daemon) GroomAll() int {
+	if d.locked.Load() {
+		return 0
+	}
+	d.pmu.RLock()
+	var gs []groomer
+	for _, p := range d.providers {
+		if g, ok := p.(groomer); ok {
+			gs = append(gs, g)
+		}
+	}
+	d.pmu.RUnlock()
+
+	total := 0
+	for _, g := range gs {
+		if d.ctx.Err() != nil {
+			break
+		}
+		ctx, cancel := context.WithTimeout(d.ctx, groomTimeout)
+		n, err := g.Groom(ctx)
+		cancel()
+		name := ""
+		if p, ok := g.(provider.TokenProvider); ok {
+			name = p.Name()
+		}
+		if err != nil {
+			slog.Warn("token grooming failed", "provider", name, "error", err)
+			continue
+		}
+		if n > 0 {
+			slog.Info("groomed tokens", "provider", name, "removed", n)
+		}
+		total += n
+	}
+	return total
 }
 
 // handleStatus returns the current daemon status.

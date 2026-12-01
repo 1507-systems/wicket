@@ -1,0 +1,346 @@
+package provider
+
+// Tests for long-lived Cloudflare tokens: opt-in only, capped at 90 days,
+// ledgered, and superseded ones revoked by Groom. The incident these pin:
+// 38 year-long wicket tokens filled the ~50-token cap because every get after
+// a daemon restart minted a new one and nothing revoked the old (Cortex
+// ext:reference_cf_api_token_cap_exhaustion, 2026-12-01).
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// fakeCF is a stub of the Cloudflare token API: it mints tokens with ids
+// "id-1", "id-2", ..., lists the live set, and records deletes.
+type fakeCF struct {
+	mu       sync.Mutex
+	next     int
+	live     []cfTokenMeta
+	mints    int
+	deleted  []string
+	failMint bool
+	noID     bool
+	// partial makes the list report more tokens than it returns.
+	partial bool
+}
+
+func (f *fakeCF) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/user/tokens", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if r.Method == http.MethodGet {
+			total := len(f.live)
+			if f.partial {
+				total += 100
+			}
+			b, _ := json.Marshal(map[string]any{"success": true, "result": f.live,
+				"result_info": map[string]any{"total_count": total}})
+			w.Write(b)
+			return
+		}
+		f.mints++
+		if f.failMint {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"success":false}`)
+			return
+		}
+		var body struct {
+			Name      string `json:"name"`
+			ExpiresOn string `json:"expires_on"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		f.next++
+		id := fmt.Sprintf("id-%d", f.next)
+		f.live = append(f.live, cfTokenMeta{ID: id, Name: body.Name, Status: "active", ExpiresOn: body.ExpiresOn})
+		if f.noID {
+			id = ""
+		}
+		fmt.Fprintf(w, `{"success":true,"result":{"id":%q,"value":"secret-%d"}}`, id, f.next)
+	})
+	mux.HandleFunc("/user/tokens/", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		id := strings.TrimPrefix(r.URL.Path, "/user/tokens/")
+		f.deleted = append(f.deleted, id)
+		kept := f.live[:0]
+		for _, t := range f.live {
+			if t.ID != id {
+				kept = append(kept, t)
+			}
+		}
+		f.live = kept
+		fmt.Fprint(w, `{"success":true}`)
+	})
+	return mux
+}
+
+// newLongLived builds a provider with one scope and the given TTL against a
+// fakeCF, with a ledger in a temp dir and a controllable clock.
+func newLongLived(t *testing.T, ttl time.Duration) (*Cloudflare, *fakeCF, *Ledger, *time.Time) {
+	t.Helper()
+	f := &fakeCF{}
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+	c := NewCloudflare("cf-ci", "meta-token", ttl, CloudflareConfig{Scopes: map[string]CloudflareScope{
+		"deploy": {Permissions: []string{"p"}, AccountIDs: []string{"a"}},
+	}})
+	c.client = srv.Client()
+	c.apiBase = srv.URL
+	clock := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	c.now = func() time.Time { return clock }
+	l := NewLedger(filepath.Join(t.TempDir(), "ledger.json"))
+	c.SetLedger(l)
+	return c, f, l, &clock
+}
+
+func longOpt() map[string]any { return map[string]any{OptLongLived: true} }
+
+func TestConfiguredTTLAboveMaxIsClamped(t *testing.T) {
+	c := NewCloudflare("cf", "m", 8760*time.Hour, CloudflareConfig{})
+	if c.TTL() != cfMaxTTL {
+		t.Fatalf("TTL = %s, want clamp to %s: no wicket token may live a year", c.TTL(), cfMaxTTL)
+	}
+}
+
+func TestLongLivedScopeRefusesPlainGet(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 8760*time.Hour)
+	_, err := c.GetToken(context.Background(), "deploy", nil)
+	if err == nil || !strings.Contains(err.Error(), "--long-lived") {
+		t.Fatalf("plain get on a long-TTL scope: err = %v, want a refusal naming --long-lived", err)
+	}
+	if f.mints != 0 {
+		t.Fatalf("mints = %d, want 0: a refused get must not mint", f.mints)
+	}
+}
+
+func TestLongLivedScopeAllowsShortTTLWithoutFlag(t *testing.T) {
+	c, f, l, _ := newLongLived(t, 2160*time.Hour)
+	tok, err := c.GetToken(context.Background(), "deploy", map[string]any{"ttl": "15m"})
+	if err != nil {
+		t.Fatalf("short ttl on long scope: %v", err)
+	}
+	if tok.Type != "short-lived" || f.mints != 1 {
+		t.Fatalf("type=%s mints=%d, want short-lived and one mint", tok.Type, f.mints)
+	}
+	if es, _ := l.Entries(""); len(es) != 0 {
+		t.Fatalf("ledger = %v, want empty: short tokens are not ledgered", es)
+	}
+}
+
+func TestLongLivedRefusedWithoutLedger(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	c.SetLedger(nil)
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err == nil {
+		t.Fatal("want refusal without a ledger")
+	}
+	if f.mints != 0 {
+		t.Fatalf("mints = %d, want 0", f.mints)
+	}
+}
+
+func TestLongLivedRefusedWhenLedgerUnreadable(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	blocker := filepath.Join(t.TempDir(), "file")
+	os.WriteFile(blocker, nil, 0600)
+	c.SetLedger(NewLedger(filepath.Join(blocker, "ledger.json")))
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err == nil {
+		t.Fatal("want refusal when the ledger path cannot be read")
+	}
+	if f.mints != 0 {
+		t.Fatalf("mints = %d, want 0", f.mints)
+	}
+}
+
+func TestLongLivedRefusedWhenLedgerCorrupt(t *testing.T) {
+	c, f, l, _ := newLongLived(t, 2160*time.Hour)
+	if err := os.WriteFile(l.Path(), []byte("{not json"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err == nil {
+		t.Fatal("want refusal with a corrupt ledger")
+	}
+	if f.mints != 0 {
+		t.Fatalf("mints = %d, want 0", f.mints)
+	}
+}
+
+func TestLongLivedMintIsLedgeredAndSupersedesPrevious(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 8760*time.Hour)
+
+	tok1, err := c.GetToken(context.Background(), "deploy", longOpt())
+	if err != nil {
+		t.Fatalf("first long-lived mint: %v", err)
+	}
+	if tok1.Type != "long-lived" {
+		t.Errorf("type = %q, want long-lived", tok1.Type)
+	}
+	if got := tok1.ExpiresAt.Sub(*clock); got != cfMaxTTL {
+		t.Errorf("lifetime = %s, want %s (clamped)", got, cfMaxTTL)
+	}
+
+	*clock = clock.Add(time.Hour)
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err != nil {
+		t.Fatalf("second long-lived mint: %v", err)
+	}
+
+	es, err := l.Entries("cf-ci")
+	if err != nil || len(es) != 2 {
+		t.Fatalf("ledger entries = %v (err %v), want 2", es, err)
+	}
+	if es[0].ID != "id-1" || es[0].RevokeAfter == nil || !es[0].RevokeAfter.Equal(clock.Add(cfSupersedeGrace)) {
+		t.Errorf("first entry = %+v, want id-1 superseded, revoke after %s", es[0], clock.Add(cfSupersedeGrace))
+	}
+	if es[1].ID != "id-2" || es[1].RevokeAfter != nil || !strings.HasPrefix(es[1].Name, "wicket-cf-ci-deploy-") {
+		t.Errorf("second entry = %+v, want id-2 current", es[1])
+	}
+	b, _ := os.ReadFile(l.Path())
+	if strings.Contains(string(b), "secret-") {
+		t.Fatal("ledger contains a token value; it must hold ids and names only")
+	}
+	if fi, _ := os.Stat(l.Path()); fi.Mode().Perm() != 0600 {
+		t.Errorf("ledger mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if len(f.deleted) != 0 {
+		t.Errorf("deleted = %v at mint time, want none: revocation waits for the grace period", f.deleted)
+	}
+}
+
+func TestGroomRevokesSupersededOnlyAfterGrace(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	c.GetToken(context.Background(), "deploy", longOpt())
+	c.GetToken(context.Background(), "deploy", longOpt())
+
+	// Foreign tokens that must always survive: a valid wicket token not in
+	// the ledger (another host's, or minted before the ledger existed), a
+	// human-named token, and the root minter.
+	f.mu.Lock()
+	far := clock.Add(300 * 24 * time.Hour).Format(time.RFC3339)
+	f.live = append(f.live,
+		cfTokenMeta{ID: "other-host", Name: "wicket-cf-ci-deploy-1700000000", Status: "active", ExpiresOn: far},
+		cfTokenMeta{ID: "human", Name: "cortex-backup-ci", Status: "active"},
+		cfTokenMeta{ID: "minter", Name: "token-creator", Status: "active"},
+	)
+	f.mu.Unlock()
+
+	n, err := c.Groom(context.Background())
+	if err != nil || n != 0 || len(f.deleted) != 0 {
+		t.Fatalf("inside grace: n=%d err=%v deleted=%v, want nothing revoked", n, err, f.deleted)
+	}
+
+	*clock = clock.Add(cfSupersedeGrace + time.Minute)
+	n, err = c.Groom(context.Background())
+	if err != nil || n != 1 {
+		t.Fatalf("after grace: n=%d err=%v, want 1", n, err)
+	}
+	if len(f.deleted) != 1 || f.deleted[0] != "id-1" {
+		t.Fatalf("deleted = %v, want [id-1] only", f.deleted)
+	}
+	es, _ := l.Entries("")
+	if len(es) != 1 || es[0].ID != "id-2" {
+		t.Fatalf("ledger after groom = %+v, want only id-2", es)
+	}
+}
+
+func TestGroomNeverRevokesLedgerIDWhoseLiveNameDiffers(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	past := clock.Add(-time.Hour)
+	// A ledger entry whose id now belongs to a token that is not the one
+	// wicket minted (renamed, or a forged ledger): never delete it.
+	l.Record(LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "minter", Name: "wicket-cf-ci-deploy-1", IssuedAt: past.Add(-time.Hour)}, 0)
+	l.Record(LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "x", Name: "wicket-cf-ci-deploy-2", IssuedAt: past}, 0)
+	f.live = []cfTokenMeta{{ID: "minter", Name: "token-creator", Status: "active"}}
+
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", f.deleted)
+	}
+	// "x" is not live and the list was complete, so it is dropped from the
+	// ledger; "minter" stays recorded (not revoked, not forgotten).
+	es, _ := l.Entries("")
+	if len(es) != 1 || es[0].ID != "minter" {
+		t.Fatalf("ledger = %+v, want only the mismatched entry kept", es)
+	}
+}
+
+func TestGroomKeepsLedgerEntriesWhenListIncomplete(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	l.Record(LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "unseen", Name: "wicket-cf-ci-deploy-1", IssuedAt: clock.Add(-48 * time.Hour)}, 0)
+	f.partial = true
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := l.Entries(""); len(es) != 1 {
+		t.Fatalf("ledger = %+v, want entry kept when the token list was partial", es)
+	}
+}
+
+func TestGroomOnlyTouchesItsOwnProvidersLedgerEntries(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	name := "wicket-other-deploy-1"
+	l.Record(LedgerEntry{Provider: "other", Scope: "deploy", ID: "o1", Name: name, IssuedAt: clock.Add(-48 * time.Hour)}, 0)
+	l.Record(LedgerEntry{Provider: "other", Scope: "deploy", ID: "o2", Name: "wicket-other-deploy-2", IssuedAt: clock.Add(-47 * time.Hour)}, 0)
+	f.live = []cfTokenMeta{{ID: "o1", Name: name, Status: "active", ExpiresOn: clock.Add(time.Hour * 1000).Format(time.RFC3339)}}
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none: provider cf-ci must leave provider other's tokens to it", f.deleted)
+	}
+}
+
+func TestLongLivedMintRevokedWhenLedgerWriteFails(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	// A ledger in a read-only directory: reads see "not found" (so Check
+	// passes) but every write fails.
+	ro := t.TempDir()
+	if err := os.Chmod(ro, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(ro, 0700) })
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	c.SetLedger(NewLedger(filepath.Join(ro, "ledger.json")))
+
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err == nil {
+		t.Fatal("want an error when the ledger cannot record the token")
+	}
+	if f.mints != 1 || len(f.deleted) != 1 || f.deleted[0] != "id-1" {
+		t.Fatalf("mints=%d deleted=%v, want the unrecorded token revoked", f.mints, f.deleted)
+	}
+}
+
+func TestLongLivedMintWithoutIDIsNotHandedOut(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	f.noID = true
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err == nil {
+		t.Fatal("want an error when Cloudflare returns no token id")
+	}
+}
+
+func TestShortTokensAreNotLedgered(t *testing.T) {
+	c, _, l, _ := newLongLived(t, 15*time.Minute)
+	if _, err := c.GetToken(context.Background(), "deploy", nil); err != nil {
+		t.Fatal(err)
+	}
+	// The long-lived flag on a short scope is harmless and still not ledgered.
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := l.Entries(""); len(es) != 0 {
+		t.Fatalf("ledger = %+v, want empty", es)
+	}
+}
