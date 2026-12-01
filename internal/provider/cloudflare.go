@@ -102,8 +102,10 @@ type Cloudflare struct {
 	ledger *Ledger
 	// now is the clock; overridable in tests.
 	now func() time.Time
-	// llMu serializes long-lived mints and retires on this provider, so two
-	// concurrent mints cannot interleave with a retire (review D3).
+	// llMu serializes long-lived mints, retires and grooms on this provider,
+	// so two concurrent mints cannot interleave with a retire (review D3), and
+	// a groom cannot read the ledger after a mint recorded inside its
+	// list-then-read window and drop that entry as "already gone".
 	llMu sync.Mutex
 }
 
@@ -248,6 +250,12 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 	// The daemon also grooms on a timer (see Groom), so this is the backstop.
 	value, id, err := c.mintToken(ctx, metaToken, bodyJSON)
 	if err != nil {
+		if !longLived {
+			// A long-lived mint already holds llMu; a short one takes it so
+			// this groom is serialized with mints, retires and the timer.
+			c.llMu.Lock()
+			defer c.llMu.Unlock()
+		}
 		pruned, gErr := c.groom(ctx, metaToken, ledger)
 		if gErr != nil {
 			slog.Warn("cloudflare token grooming failed after a failed mint",
@@ -364,16 +372,22 @@ func (c *Cloudflare) Retire(ctx context.Context, scope, consumer string) ([]Reti
 	if _, gErr := c.groom(ctx, metaToken, ledger); gErr != nil {
 		slog.Warn("groom after retire failed; the hourly groom will retry", "provider", c.name, "error", gErr)
 	}
-	// Whatever is still in the ledger was not revoked yet.
+	// Whatever is still in the ledger was not revoked yet. If the ledger
+	// cannot be read back, nothing is known to be revoked: report every token
+	// as retired-but-not-revoked (the hourly groom retries) rather than
+	// claiming success.
+	es, lErr := ledger.Entries(c.name)
 	remaining := map[string]bool{}
-	if es, err := ledger.Entries(c.name); err == nil {
-		for _, e := range es {
-			remaining[e.ID] = true
-		}
+	for _, e := range es {
+		remaining[e.ID] = true
+	}
+	if lErr != nil {
+		slog.Warn("ledger unreadable after retire; reporting retired tokens as not yet revoked",
+			"provider", c.name, "error", lErr)
 	}
 	out := make([]RetiredToken, 0, len(retired))
 	for _, e := range retired {
-		out = append(out, RetiredToken{ID: e.ID, Name: e.Name, Revoked: !remaining[e.ID]})
+		out = append(out, RetiredToken{ID: e.ID, Name: e.Name, Revoked: lErr == nil && !remaining[e.ID]})
 	}
 	return out, nil
 }
@@ -566,6 +580,8 @@ func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 	if metaToken == "" {
 		return 0, nil // closed (locked/shut down): nothing to groom with
 	}
+	c.llMu.Lock()
+	defer c.llMu.Unlock()
 	return c.groom(ctx, metaToken, ledger)
 }
 
@@ -591,7 +607,11 @@ func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 // the ledger recorded. A token wicket did not mint is never in the ledger; the
 // root minter is never named "wicket-" and never in the ledger. Tokens a ledger
 // entry no longer matches live (deleted by hand, expired) are dropped from the
-// ledger, but only when the token list was complete.
+// ledger, but only when the token list was complete AND the entry was issued
+// more than groomGracePeriod ago: an entry recorded after the list was taken
+// (a mint racing this sweep) is legitimately absent from it, and dropping it
+// would leave a pushed token untracked. Callers hold llMu, so this is a second
+// line of defence.
 //
 // A delete failure is logged and skipped rather than aborting the sweep: one
 // stubborn token must not prevent reclaiming the rest.
@@ -644,7 +664,7 @@ func (c *Cloudflare) groom(ctx context.Context, metaToken string, ledger *Ledger
 		}
 		t, ok := live[e.ID]
 		if !ok {
-			if complete {
+			if complete && e.IssuedAt.Before(now.Add(-groomGracePeriod)) {
 				drop = append(drop, e.ID) // already gone (revoked by hand, or expired and reaped)
 			}
 			continue

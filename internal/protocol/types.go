@@ -115,6 +115,8 @@ type AuditEntry struct {
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
 	Success      bool       `json:"success"`
 	Error        string     `json:"error,omitempty"`
+	Consumer     string     `json:"consumer,omitempty"`
+	TokenIDs     []string   `json:"token_ids,omitempty"`
 }
 
 // LockResponse is returned by the "lock" action.

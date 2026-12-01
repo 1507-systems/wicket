@@ -910,11 +910,17 @@ func (d *Daemon) GroomAll() int {
 // It is audited like a get.
 func (d *Daemon) handleRetire(conn net.Conn, req *protocol.Request, peer *PeerInfo) {
 	consumer, _ := req.Options[protocol.RetireRequestConsumer].(string)
+	// The consumer is caller-supplied: only a well-formed one goes in the
+	// audit log.
+	auditConsumer := ""
+	if provider.ValidConsumer(consumer) {
+		auditConsumer = consumer
+	}
 	fail := func(code, msg string) {
 		d.auditor.Log(audit.Entry{
 			Timestamp: time.Now().UTC(), Action: "retire", Provider: req.Provider, Scope: req.Scope,
 			CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary,
-			Success: false, Error: msg,
+			Success: false, Error: msg, Consumer: auditConsumer,
 		})
 		writeJSON(conn, protocol.ErrorResponse{Error: msg, Code: code})
 	}
@@ -946,12 +952,15 @@ func (d *Daemon) handleRetire(conn net.Conn, req *protocol.Request, peer *PeerIn
 		return
 	}
 	resp := protocol.RetireResponse{Retired: []protocol.RetiredToken{}}
+	var ids []string
 	for _, t := range retired {
 		resp.Retired = append(resp.Retired, protocol.RetiredToken{ID: t.ID, Name: t.Name, Revoked: t.Revoked})
+		ids = append(ids, t.ID)
 	}
 	d.auditor.Log(audit.Entry{
 		Timestamp: time.Now().UTC(), Action: "retire", Provider: req.Provider, Scope: req.Scope,
 		CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary, Success: true,
+		Consumer: auditConsumer, TokenIDs: ids,
 	})
 	writeJSON(conn, resp)
 }
@@ -1110,6 +1119,8 @@ func (d *Daemon) handleAudit(conn net.Conn, req *protocol.Request) {
 			ExpiresAt:    e.ExpiresAt,
 			Success:      e.Success,
 			Error:        e.Error,
+			Consumer:     e.Consumer,
+			TokenIDs:     e.TokenIDs,
 		}
 	}
 

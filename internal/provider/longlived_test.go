@@ -32,6 +32,11 @@ type fakeCF struct {
 	noID     bool
 	// partial makes the list report more tokens than it returns.
 	partial bool
+	// lists counts list (GET) requests.
+	lists int
+	// onList, when set, runs after the list response is built, i.e. inside
+	// a groom's list-then-read-ledger window.
+	onList func()
 }
 
 func (f *fakeCF) handler() http.Handler {
@@ -46,6 +51,10 @@ func (f *fakeCF) handler() http.Handler {
 			}
 			b, _ := json.Marshal(map[string]any{"success": true, "result": f.live,
 				"result_info": map[string]any{"total_count": total}})
+			f.lists++
+			if f.onList != nil {
+				f.onList()
+			}
 			w.Write(b)
 			return
 		}
@@ -472,5 +481,78 @@ func TestListTokensMarksLedgeredAndMintsNothing(t *testing.T) {
 	}
 	if f.mints != mintsBefore || len(f.deleted) != 0 {
 		t.Fatalf("listing minted or deleted: mints %d->%d deleted %v", mintsBefore, f.mints, f.deleted)
+	}
+}
+
+// A long-lived mint recorded after a groom took its token list (so the new
+// token is absent from that list) must not be dropped from the ledger as
+// "already gone": the pushed token would become untracked and a later retire
+// would keep the wrong one (post-merge review of wicket#36, defect 1).
+func TestGroomKeepsEntryRecordedDuringSweep(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	f.onList = func() {
+		rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", Consumer: "gh:o/r",
+			ID: "racing", Name: "wicket-cf-ci-deploy-2", IssuedAt: *clock}, nil)
+	}
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := l.Entries(""); len(es) != 1 || es[0].ID != "racing" {
+		t.Fatalf("ledger = %+v, want the entry recorded mid-sweep kept", es)
+	}
+	// Once it is older than the grace period and still absent from a
+	// complete list, it really is gone and is dropped.
+	f.onList = nil
+	*clock = clock.Add(groomGracePeriod + time.Second)
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := l.Entries(""); len(es) != 0 {
+		t.Fatalf("ledger = %+v, want the stale absent entry dropped", es)
+	}
+}
+
+// Groom is serialized with long-lived mints and retires: it must not list
+// tokens while one holds llMu.
+func TestGroomWaitsForLongLivedLock(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	c.llMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.Groom(context.Background())
+	}()
+	time.Sleep(50 * time.Millisecond)
+	f.mu.Lock()
+	early := f.lists
+	f.mu.Unlock()
+	c.llMu.Unlock()
+	<-done
+	if early != 0 {
+		t.Fatalf("groom listed %d times while llMu was held, want 0", early)
+	}
+	if f.lists != 1 {
+		t.Fatalf("lists = %d after unlock, want 1", f.lists)
+	}
+}
+
+// If the ledger cannot be read back after the groom, Retire must not claim
+// the tokens were revoked (post-merge review of wicket#36, defect 3).
+func TestRetireReportsNotRevokedWhenLedgerUnreadable(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	c.GetToken(context.Background(), "deploy", longOpt()) // id-1
+	*clock = clock.Add(time.Minute)
+	c.GetToken(context.Background(), "deploy", longOpt()) // id-2
+	f.onList = func() {
+		if err := os.WriteFile(l.Path(), []byte("{corrupt"), 0600); err != nil {
+			t.Error(err)
+		}
+	}
+	got, err := c.Retire(context.Background(), "deploy", "gh:o/r")
+	if err != nil {
+		t.Fatalf("retire: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "id-1" || got[0].Revoked {
+		t.Fatalf("retired = %+v, want id-1 reported not revoked", got)
 	}
 }
