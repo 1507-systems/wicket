@@ -993,6 +993,16 @@ type reloadResult struct {
 	Added   []string // serving now, not before
 	Removed []string // served before, not now
 	Skipped []string // configured, but the credential is not in coffer yet
+	// Changed lists providers served before and after whose config.yaml
+	// entry changed (scopes, account IDs, credential path, TTL, ...). Without
+	// it, a scope added to an existing provider applied silently: reload
+	// printed only a provider count, so it looked like nothing had happened
+	// and people restarted the daemon "to be sure" (issue 204d4ea2).
+	Changed []string
+	// ScopesAdded / ScopesRemoved name, per changed provider, the scope
+	// names that appeared in or left its config.yaml entry.
+	ScopesAdded   map[string][]string
+	ScopesRemoved map[string][]string
 }
 
 // errReloadConfig marks a reload that failed reading config.yaml (as opposed
@@ -1041,7 +1051,8 @@ func (d *Daemon) reloadDetailed() (reloadResult, error) {
 
 	// Tokens minted under a config that changed or went away must not be
 	// served from the cache.
-	for name, old := range d.cfg.Providers {
+	oldProvs := d.cfg.Providers
+	for name, old := range oldProvs {
 		if nc, ok := provs[name]; !ok || !reflect.DeepEqual(old, nc) {
 			d.cache.evictProvider(name)
 		}
@@ -1058,10 +1069,36 @@ func (d *Daemon) reloadDetailed() (reloadResult, error) {
 			res.Removed = append(res.Removed, name)
 		}
 	}
+	for name := range after {
+		oc, wasConfigured := oldProvs[name]
+		if !before[name] || !wasConfigured {
+			continue
+		}
+		nc := provs[name]
+		if reflect.DeepEqual(oc, nc) {
+			continue
+		}
+		res.Changed = append(res.Changed, name)
+		if add := scopeDiff(nc.Scopes, oc.Scopes); len(add) > 0 {
+			if res.ScopesAdded == nil {
+				res.ScopesAdded = make(map[string][]string)
+			}
+			res.ScopesAdded[name] = add
+		}
+		if rem := scopeDiff(oc.Scopes, nc.Scopes); len(rem) > 0 {
+			if res.ScopesRemoved == nil {
+				res.ScopesRemoved = make(map[string][]string)
+			}
+			res.ScopesRemoved[name] = rem
+		}
+	}
 	sort.Strings(res.Added)
 	sort.Strings(res.Removed)
+	sort.Strings(res.Changed)
 	res.Skipped = skipped
-	slog.Info("reload complete", "providers_added", res.Added, "providers_removed", res.Removed, "providers_skipped", res.Skipped)
+	slog.Info("reload complete", "providers_added", res.Added, "providers_removed", res.Removed,
+		"providers_changed", res.Changed, "scopes_added", res.ScopesAdded, "scopes_removed", res.ScopesRemoved,
+		"providers_skipped", res.Skipped)
 	return res, nil
 }
 
@@ -1074,6 +1111,18 @@ func (d *Daemon) providerNames() map[string]bool {
 		names[name] = true
 	}
 	return names
+}
+
+// scopeDiff returns the scope names in a that are not in b, sorted.
+func scopeDiff(a, b map[string]config.ScopeConfig) []string {
+	var out []string
+	for name := range a {
+		if _, ok := b[name]; !ok {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // nonProviderChanges lists the top-level settings that differ between the
@@ -1134,6 +1183,9 @@ func (d *Daemon) handleReload(conn net.Conn) {
 		ProvidersLoaded:  providersLoaded,
 		ProvidersAdded:   res.Added,
 		ProvidersRemoved: res.Removed,
+		ProvidersChanged: res.Changed,
+		ScopesAdded:      res.ScopesAdded,
+		ScopesRemoved:    res.ScopesRemoved,
 		ProvidersSkipped: res.Skipped,
 	})
 }

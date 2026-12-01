@@ -1,6 +1,15 @@
 <!-- summary: Local credential broker daemon — exchanges root secrets from Coffer for short-lived scoped tokens via Unix socket. -->
 # Wicket -- Project Log
 
+## 2026-11-30
+
+### `wicket reload` reports scope and setting changes (issue 204d4ea2)
+
+- Since #33 (2026-11-21, pin 5874894) reload re-reads and validates `config.yaml` and swaps the provider map atomically, keeping the old one on a parse/validation error. That already applied scope edits on an existing provider, but the CLI printed only `N providers loaded`, so a scope change looked like a no-op.
+- Evidence (Verve, 2026-11-30): the 20:33:42 reload loaded `cloudflare` with the new `email-routing-probe` scope; the daemon was still restarted 26 s later because nothing said the scope had landed, and Cortex issue 204d4ea2 recorded it as a recurrence.
+- Reload now returns `providers_changed`, `scopes_added` and `scopes_removed`; the CLI prints `changed: cloudflare (scopes +email-routing-probe)`, or `no provider config changes since the last load` when nothing changed.
+- Tests: scope add/remove on an existing cloudflare provider (applied, reported, its cache evicted, others kept), a non-scope edit, no-change, and an invalid config keeping the running scopes.
+
 ## 2026-11-07
 
 ### No-deploy alert pause

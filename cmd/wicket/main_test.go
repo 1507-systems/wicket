@@ -67,3 +67,19 @@ func TestWantsHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestScopeChangeSummary(t *testing.T) {
+	cases := []struct {
+		added, removed []string
+		want           string
+	}{
+		{[]string{"email-routing-probe"}, nil, " (scopes +email-routing-probe)"},
+		{[]string{"a"}, []string{"b"}, " (scopes +a -b)"},
+		{nil, nil, " (settings)"},
+	}
+	for _, c := range cases {
+		if got := scopeChangeSummary(c.added, c.removed); got != c.want {
+			t.Errorf("scopeChangeSummary(%v, %v) = %q, want %q", c.added, c.removed, got, c.want)
+		}
+	}
+}

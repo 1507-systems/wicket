@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -733,5 +734,144 @@ func TestLockDuringSlowLoadsWins(t *testing.T) {
 			t.Fatalf("reset unlock: %v", err)
 		}
 		t.Setenv("FAKE_COFFER_SLEEP", "0.4")
+	}
+}
+
+// writeCloudflareReloadConfig writes a config.yaml with one cloudflare
+// provider "cf" (root credential cf/meta) carrying the given scope names, plus
+// a passthrough "alpha" (a/one), and returns its path.
+func writeCloudflareReloadConfig(t *testing.T, dir, vaultDir string, accountID string, scopes ...string) string {
+	t.Helper()
+	stateDir := t.TempDir()
+	var b strings.Builder
+	fmt.Fprintf(&b, "coffer_path: %s\nsocket_path: %s\naudit_log: %s\npid_file: %s\nproviders:\n",
+		vaultDir, filepath.Join(stateDir, "w.sock"), filepath.Join(stateDir, "audit.log"), filepath.Join(stateDir, "w.pid"))
+	b.WriteString("  alpha:\n    type: passthrough\n    credential: a/one\n")
+	b.WriteString("  cf:\n    type: cloudflare\n    root_credential: cf/meta\n    default_ttl: 15m\n    scopes:\n")
+	for _, s := range scopes {
+		fmt.Fprintf(&b, "      %s:\n        permissions: [\"Zone Read\"]\n        account_ids: [%q]\n", s, accountID)
+	}
+	p := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(p, []byte(b.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func servedScopes(d *Daemon, name string) string {
+	d.pmu.RLock()
+	defer d.pmu.RUnlock()
+	p, ok := d.providers[name]
+	if !ok {
+		return "<not served>"
+	}
+	s := p.Scopes()
+	sort.Strings(s)
+	return fmt.Sprint(s)
+}
+
+// Issue 204d4ea2: a scope added to (or removed from) an EXISTING provider in
+// config.yaml must apply on `wicket reload`, and the reload must say so --
+// before, it printed only a provider count, so a scope change looked like a
+// no-op and people restarted the daemon.
+func TestReloadAppliesAndReportsScopeChangesOnExistingProvider(t *testing.T) {
+	binDir, vaultDir, cfgDir := t.TempDir(), t.TempDir(), t.TempDir()
+	installFakeCoffer(t, binDir)
+	setFakeCofferValue(t, vaultDir, "a/one", "v1")
+	setFakeCofferValue(t, vaultDir, "cf/meta", "meta-token")
+	cfgPath := writeCloudflareReloadConfig(t, cfgDir, vaultDir, "acct1", "read", "old-probe")
+	d := newConfigFileDaemon(t, cfgPath)
+	if got := servedScopes(d, "cf"); got != "[old-probe read]" {
+		t.Fatalf("initial cf scopes = %s", got)
+	}
+
+	exp := time.Now().Add(time.Hour)
+	d.cache.put("cf", "read", &provider.Token{Value: "minted-under-old-config", ExpiresAt: &exp}, time.Now())
+	d.cache.put("alpha", "token", &provider.Token{Value: "kept", ExpiresAt: &exp}, time.Now())
+
+	writeCloudflareReloadConfig(t, cfgDir, vaultDir, "acct1", "read", "new-probe")
+	raw := callHandleReload(t, d)
+	if raw["status"] != "reloaded" {
+		t.Fatalf("reload response = %v", raw)
+	}
+	if fmt.Sprint(raw["providers_changed"]) != "[cf]" {
+		t.Errorf("providers_changed = %v, want [cf]", raw["providers_changed"])
+	}
+	added, _ := raw["scopes_added"].(map[string]any)
+	removed, _ := raw["scopes_removed"].(map[string]any)
+	if fmt.Sprint(added["cf"]) != "[new-probe]" || fmt.Sprint(removed["cf"]) != "[old-probe]" {
+		t.Errorf("scopes_added=%v scopes_removed=%v, want cf:+new-probe -old-probe", raw["scopes_added"], raw["scopes_removed"])
+	}
+	if raw["providers_added"] != nil || raw["providers_removed"] != nil {
+		t.Errorf("a scope edit reported providers added/removed: %v", raw)
+	}
+
+	// The new scope set is what is served now, with no restart.
+	if got := servedScopes(d, "cf"); got != "[new-probe read]" {
+		t.Errorf("cf scopes after reload = %s, want [new-probe read]", got)
+	}
+	if got := callHandleGet(t, d, "cf", "old-probe"); got["error"] == nil {
+		t.Errorf("removed scope still served: %v", got)
+	}
+	// The changed provider's cached tokens are gone; the unchanged one's stay.
+	if d.cache.get("cf", "read", time.Now()) != nil {
+		t.Error("token minted under the old cf config survived the reload")
+	}
+	if d.cache.get("alpha", "token", time.Now()) == nil {
+		t.Error("unchanged provider's cached token was evicted")
+	}
+}
+
+// A non-scope edit (here an account ID) is reported as changed without a
+// scope diff; an unchanged config reports nothing changed.
+func TestReloadReportsSettingChangeAndNoChange(t *testing.T) {
+	binDir, vaultDir, cfgDir := t.TempDir(), t.TempDir(), t.TempDir()
+	installFakeCoffer(t, binDir)
+	setFakeCofferValue(t, vaultDir, "a/one", "v1")
+	setFakeCofferValue(t, vaultDir, "cf/meta", "meta-token")
+	cfgPath := writeCloudflareReloadConfig(t, cfgDir, vaultDir, "acct1", "read")
+	d := newConfigFileDaemon(t, cfgPath)
+
+	res, err := d.reloadDetailed()
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if len(res.Changed)+len(res.Added)+len(res.Removed) != 0 || res.ScopesAdded != nil || res.ScopesRemoved != nil {
+		t.Errorf("unchanged config reported changes: %+v", res)
+	}
+
+	writeCloudflareReloadConfig(t, cfgDir, vaultDir, "acct2", "read")
+	res, err = d.reloadDetailed()
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if fmt.Sprint(res.Changed) != "[cf]" || res.ScopesAdded != nil || res.ScopesRemoved != nil {
+		t.Errorf("account_id edit: %+v, want Changed [cf] with no scope diff", res)
+	}
+}
+
+// A broken config.yaml leaves the running scopes in place (atomic: the old
+// config keeps serving).
+func TestReloadKeepsScopesWhenConfigIsBroken(t *testing.T) {
+	binDir, vaultDir, cfgDir := t.TempDir(), t.TempDir(), t.TempDir()
+	installFakeCoffer(t, binDir)
+	setFakeCofferValue(t, vaultDir, "a/one", "v1")
+	setFakeCofferValue(t, vaultDir, "cf/meta", "meta-token")
+	cfgPath := writeCloudflareReloadConfig(t, cfgDir, vaultDir, "acct1", "read")
+	d := newConfigFileDaemon(t, cfgPath)
+
+	// Valid YAML, invalid config: a cloudflare provider with no scopes.
+	bad := "coffer_path: " + vaultDir + "\nproviders:\n  cf:\n    type: cloudflare\n    root_credential: cf/meta\n"
+	if err := os.WriteFile(cfgPath, []byte(bad), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Reload(); !errors.Is(err, errReloadConfig) {
+		t.Fatalf("Reload() with an invalid config = %v, want errReloadConfig", err)
+	}
+	if got := servedScopes(d, "cf"); got != "[read]" {
+		t.Errorf("cf scopes after failed reload = %s, want [read]", got)
+	}
+	if got := servedScopes(d, "alpha"); got != "[token]" {
+		t.Errorf("alpha after failed reload = %s, want served", got)
 	}
 }

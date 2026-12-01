@@ -99,5 +99,10 @@ type ReloadResponse struct {
 	ProvidersLoaded  int      `json:"providers_loaded"`
 	ProvidersAdded   []string `json:"providers_added,omitempty"`   // new in config.yaml since the last load
 	ProvidersRemoved []string `json:"providers_removed,omitempty"` // gone from config.yaml
-	ProvidersSkipped []string `json:"providers_skipped,omitempty"` // configured, credential not in coffer yet
+	// ProvidersChanged: still served, but their config.yaml entry changed
+	// (scopes, account IDs, credential path...) and the new one now applies.
+	ProvidersChanged []string            `json:"providers_changed,omitempty"`
+	ScopesAdded      map[string][]string `json:"scopes_added,omitempty"`      // provider -> scope names new in config.yaml
+	ScopesRemoved    map[string][]string `json:"scopes_removed,omitempty"`    // provider -> scope names gone from config.yaml
+	ProvidersSkipped []string            `json:"providers_skipped,omitempty"` // configured, credential not in coffer yet
 }
