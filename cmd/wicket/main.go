@@ -1,7 +1,7 @@
 // Package main is the CLI entry point for wicket, a credential broker daemon.
 // The wicket binary acts as both the daemon and the client. The first argument
 // determines the subcommand: start, stop, status, get, lock, unlock, reload,
-// retire, tokens, audit, providers, version.
+// retire, revoke, tokens, audit, providers, version.
 package main
 
 import (
@@ -55,6 +55,8 @@ func main() {
 		cmdReload()
 	case "retire":
 		cmdRetire()
+	case "revoke":
+		cmdRevoke()
 	case "tokens":
 		cmdTokens()
 	case "audit":
@@ -97,6 +99,12 @@ Usage:
   wicket retire <provider>/<scope> --consumer NAME
                                     After pushing the newest long-lived token to NAME,
                                     revoke the older ones this host minted for NAME
+  wicket revoke <provider> --id ID --name NAME
+                                    Revoke ONE Cloudflare token that predates the
+                                    ledger, after proving it has no consumers. NAME
+                                    must be its exact current name. Refuses the
+                                    minter, unretired ledger tokens and tokens used
+                                    in the last 24h
   wicket tokens <provider> [--json] List the Cloudflare user tokens the provider's root
                                     credential sees (ids, names, expiry, last used; never values;
                                     mints nothing). Counts against the ~50-token cap
@@ -297,6 +305,48 @@ func cmdRetire() {
 		}
 		fmt.Printf("%s  %s  %s\n", t.ID, t.Name, state)
 	}
+}
+
+// cmdRevoke revokes one Cloudflare token by id and exact name.
+func cmdRevoke() {
+	var providerName, id, name string
+	args := os.Args[2:]
+	for i := 0; i < len(args); i++ {
+		switch a := args[i]; {
+		case (a == "--id" || a == "--name") && i+1 < len(args):
+			if a == "--id" {
+				id = args[i+1]
+			} else {
+				name = args[i+1]
+			}
+			i++
+		case strings.HasPrefix(a, "-") || providerName != "":
+			fatal("usage: wicket revoke <provider> --id ID --name NAME")
+		default:
+			providerName = a
+		}
+	}
+	if providerName == "" || id == "" || name == "" {
+		fatal("usage: wicket revoke <provider> --id ID --name NAME")
+	}
+	client := protocol.NewClient(config.DefaultSocketPath())
+	client.Timeout = 30 * time.Second
+	raw, err := client.SendAndCheck(&protocol.Request{
+		Action: "revoke", Provider: providerName,
+		Options: map[string]any{protocol.RevokeRequestID: id, protocol.RevokeRequestName: name},
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), protocol.ErrLocked) {
+			fmt.Fprintf(os.Stderr, "wicket: daemon is locked; run 'wicket unlock' first\n")
+			os.Exit(2)
+		}
+		fatal("revoke failed: %v", err)
+	}
+	var resp protocol.RevokeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		fatal("could not parse response: %v", err)
+	}
+	fmt.Printf("%s  %s  revoked\n", resp.ID, resp.Name)
 }
 
 // cmdTokens lists Cloudflare user tokens (metadata only) without minting.
