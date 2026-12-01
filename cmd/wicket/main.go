@@ -343,8 +343,14 @@ func cmdTokens() {
 				mark += " retired"
 			}
 		}
+		// Cloudflare always sends issued_on, so an empty IssuedOn means the
+		// daemon predates these fields: show "unknown", never "never-used",
+		// so a stale daemon cannot make live tokens look idle.
 		used := t.LastUsedOn
-		if used == "" {
+		switch {
+		case t.IssuedOn == "":
+			used = "unknown"
+		case used == "":
 			used = "never-used"
 		}
 		fmt.Printf("%s  %-8s  %-25s  %-25s  %s%s\n", t.ID, t.Status, t.ExpiresOn, used, t.Name, mark)

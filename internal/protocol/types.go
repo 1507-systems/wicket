@@ -47,7 +47,9 @@ type TokenMeta struct {
 	Status    string `json:"status"`
 	ExpiresOn string `json:"expires_on,omitempty"`
 	// IssuedOn, ModifiedOn and LastUsedOn come from Cloudflare's token list.
-	// LastUsedOn is omitted when the token has never been used.
+	// LastUsedOn is omitted when the token has never been used (or when the
+	// daemon is older than these fields; then IssuedOn is empty too).
+	// Cloudflare updates last_used_on lazily: treat it as a hint, not proof.
 	IssuedOn   string `json:"issued_on,omitempty"`
 	ModifiedOn string `json:"modified_on,omitempty"`
 	LastUsedOn string `json:"last_used_on,omitempty"`

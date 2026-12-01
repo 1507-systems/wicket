@@ -3,6 +3,12 @@
 
 ## 2026-12-01
 
+### `wicket tokens` shows last used, issued and modified times
+
+- The Cloudflare token cleanup needs to find idle tokens; the list dropped `last_used_on`. `wicket tokens --json` now passes through `issued_on`, `modified_on` and `last_used_on` (metadata only).
+- The text output gains a last-used column BEFORE the name (`never-used` when empty, `unknown` when the daemon is older than this change). Scripts should parse `--json`, not the text columns.
+- Cloudflare updates `last_used_on` lazily; it is a hint, not proof that a token is unused.
+
 ### Long-lived Cloudflare tokens: opt-in per consumer, 90-day cap, ledger, explicit retire
 
 - Problem: four providers (`cloudflare-acme`, `-drift-guard`, `-hk-ci`, `-ci`) had `default_ttl: 8760h`. The token cache is in memory only, so any get after a restart, lock or config reload minted a new year-long token and the old one was never revoked; grooming only removed EXPIRED tokens and only after a failed mint. Audit logs showed 38 year-long wicket tokens (Verve 28, Wiles 10) against the ~50 cap; count 43/50 on 2026-12-01. Most recent mints were ad-hoc agent reads using `cloudflare-drift-guard/workers-read` (Cortex ext:reference_cf_api_token_cap_exhaustion, recurrence_root_cause_2026-12-01).
