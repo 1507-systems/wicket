@@ -50,6 +50,9 @@ type LedgerEntry struct {
 	Name      string    `json:"name"` // wicket-<provider>-<scope>-<unix>
 	IssuedAt  time.Time `json:"issued_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// RecordedAt is when the entry was written (after the mint returned);
+	// grooming will not drop an entry recorded within its grace period.
+	RecordedAt time.Time `json:"recorded_at,omitzero"`
 	// RevokeAfter is set when `wicket retire` retires this token (a newer one
 	// for the same provider/scope/consumer was confirmed pushed). Grooming
 	// revokes the token once this time passes.
@@ -62,6 +65,26 @@ type LedgerEntry struct {
 type Ledger struct {
 	path string
 	mu   sync.Mutex
+	// locks holds one long-lived lock per provider name (see ProviderLock).
+	locks map[string]*sync.Mutex
+}
+
+// ProviderLock returns the lock that serializes long-lived mints, retires and
+// grooms for one provider name. It lives on the ledger, which the daemon
+// keeps across config reloads, so a reloaded provider instance shares it with
+// the instance it replaced.
+func (l *Ledger) ProviderLock(name string) *sync.Mutex {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.locks == nil {
+		l.locks = map[string]*sync.Mutex{}
+	}
+	m, ok := l.locks[name]
+	if !ok {
+		m = &sync.Mutex{}
+		l.locks[name] = m
+	}
+	return m
 }
 
 // NewLedger returns a ledger stored at path. The file is created on first write.

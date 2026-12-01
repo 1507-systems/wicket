@@ -512,27 +512,51 @@ func TestGroomKeepsEntryRecordedDuringSweep(t *testing.T) {
 	}
 }
 
-// Groom is serialized with long-lived mints and retires: it must not list
-// tokens while one holds llMu.
-func TestGroomWaitsForLongLivedLock(t *testing.T) {
-	c, f, _, _ := newLongLived(t, 2160*time.Hour)
-	c.llMu.Lock()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		c.Groom(context.Background())
-	}()
-	time.Sleep(50 * time.Millisecond)
-	f.mu.Lock()
-	early := f.lists
-	f.mu.Unlock()
-	c.llMu.Unlock()
-	<-done
-	if early != 0 {
-		t.Fatalf("groom listed %d times while llMu was held, want 0", early)
+// Groom is serialized with long-lived mints and retires: while one holds the
+// long-lived lock, Groom skips rather than listing tokens. The lock lives on
+// the shared ledger, so a reloaded instance with the same name honours it too.
+func TestGroomSkipsWhileLongLivedLockHeld(t *testing.T) {
+	c, f, l, clock := newLongLived(t, 2160*time.Hour)
+	ll := c.llLock(l)
+	ll.Lock()
+	// A second instance of the same provider (as after a config reload).
+	c2 := NewCloudflare("cf-ci", "meta-token", 2160*time.Hour, c.config)
+	c2.client, c2.apiBase, c2.now = c.client, c.apiBase, func() time.Time { return *clock }
+	c2.SetLedger(l)
+	for _, p := range []*Cloudflare{c, c2} {
+		if n, err := p.Groom(context.Background()); n != 0 || err != nil {
+			t.Fatalf("groom while locked: n=%d err=%v, want a skip", n, err)
+		}
 	}
-	if f.lists != 1 {
-		t.Fatalf("lists = %d after unlock, want 1", f.lists)
+	f.mu.Lock()
+	lists := f.lists
+	f.mu.Unlock()
+	if lists != 0 {
+		t.Fatalf("groom listed %d times while the long-lived lock was held, want 0", lists)
+	}
+	ll.Unlock()
+	if _, err := c2.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	lists = f.lists
+	f.mu.Unlock()
+	if lists != 1 {
+		t.Fatalf("lists = %d after unlock, want 1", lists)
+	}
+}
+
+// The grace period also counts from when an entry was recorded, not only
+// from IssuedAt (taken before the mint and its possible retry).
+func TestGroomKeepsEntryRecordedRecentlyButIssuedEarlier(t *testing.T) {
+	c, _, l, clock := newLongLived(t, 2160*time.Hour)
+	rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", Consumer: "gh:o/r", ID: "slow",
+		Name: "wicket-cf-ci-deploy-3", IssuedAt: clock.Add(-2 * time.Minute), RecordedAt: *clock}, nil)
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := l.Entries(""); len(es) != 1 {
+		t.Fatalf("ledger = %+v, want the just-recorded entry kept", es)
 	}
 }
 
