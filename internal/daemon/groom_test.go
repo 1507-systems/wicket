@@ -160,7 +160,8 @@ func TestHandleRetire(t *testing.T) {
 type listingProvider struct{ fakeProvider }
 
 func (l *listingProvider) ListTokens(ctx context.Context) ([]provider.TokenInfo, bool, error) {
-	return []provider.TokenInfo{{ID: "a", Name: "wicket-x", Status: "active"}}, true, nil
+	return []provider.TokenInfo{{ID: "a", Name: "wicket-x", Status: "active",
+		IssuedOn: "2026-01-01T00:00:00Z", LastUsedOn: "2026-11-30T00:00:00Z"}}, true, nil
 }
 
 func TestHandleTokens(t *testing.T) {
@@ -182,6 +183,9 @@ func TestHandleTokens(t *testing.T) {
 	}
 	if raw := call("cf"); raw["complete"] != true || len(raw["tokens"].([]any)) != 1 {
 		t.Fatalf("tokens: %v", raw)
+	} else if tok := raw["tokens"].([]any)[0].(map[string]any); tok["last_used_on"] != "2026-11-30T00:00:00Z" ||
+		tok["issued_on"] != "2026-01-01T00:00:00Z" {
+		t.Fatalf("timestamps not passed through: %v", tok)
 	}
 	if raw := call("plain"); raw["code"] != protocol.ErrInvalidRequest {
 		t.Fatalf("non-lister: %v", raw)
