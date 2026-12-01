@@ -975,8 +975,9 @@ func (d *Daemon) handleRetire(conn net.Conn, req *protocol.Request, peer *PeerIn
 
 // handleRevoke revokes one Cloudflare token by id and exact name, for tokens
 // that predate the long-lived ledger, once the operator has proven they have
-// no consumers. The provider's guards refuse the minter, ledgered tokens that
-// are not retired, and tokens used in the last 24h. Audited like a retire
+// no consumers. The provider's guards refuse the minter and any token with an
+// "API Tokens" permission, ledgered tokens that are not retired or still in
+// their retire grace, and tokens used or issued in the last 24h. Audited like a retire
 // (token id only, never a value).
 func (d *Daemon) handleRevoke(conn net.Conn, req *protocol.Request, peer *PeerInfo) {
 	id, _ := req.Options[protocol.RevokeRequestID].(string)

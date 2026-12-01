@@ -20,10 +20,16 @@ func newRevokeFixture(t *testing.T) (*Cloudflare, *fakeCF, *Ledger) {
 	c, f, l, clock := newLongLived(t, 2160*time.Hour)
 	f.mu.Lock()
 	f.verifyID = idRoot
+	var read cfPolicyMeta
+	read.PermissionGroups = append(read.PermissionGroups, struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	}{ID: "w", Name: "Workers Scripts Read"})
+	pol := []cfPolicyMeta{read}
 	f.live = append(f.live,
-		cfTokenMeta{ID: idA, Name: "old-a", Status: "active", LastUsedOn: clock.Add(-240 * time.Hour).Format(time.RFC3339)},
-		cfTokenMeta{ID: idB, Name: "busy-b", Status: "active", LastUsedOn: clock.Add(-time.Hour).Format(time.RFC3339)},
-		cfTokenMeta{ID: idRoot, Name: "Create Additional Tokens", Status: "active"})
+		cfTokenMeta{ID: idA, Name: "old-a", Status: "active", LastUsedOn: clock.Add(-240 * time.Hour).Format(time.RFC3339), Policies: pol},
+		cfTokenMeta{ID: idB, Name: "busy-b", Status: "active", LastUsedOn: clock.Add(-time.Hour).Format(time.RFC3339), Policies: pol},
+		cfTokenMeta{ID: idRoot, Name: "Create Additional Tokens", Status: "active", Policies: pol})
 	f.mu.Unlock()
 	return c, f, l
 }
@@ -80,6 +86,8 @@ func TestRevokeByIDGuards(t *testing.T) {
 				rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", Consumer: "gh:o/r", ID: idA, Name: "old-a",
 					IssuedAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}, &after)
 			}},
+		{name: "no policies", id: idA, tokName: "old-a", want: "without policies",
+			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) { f.live[0].Policies = nil }},
 		{name: "list fails", id: idA, tokName: "old-a", want: "could not list",
 			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) { f.failList = true }},
 	}
@@ -136,5 +144,16 @@ func TestRevokeByIDFailsWhenStillListed(t *testing.T) {
 	err := c.RevokeByID(context.Background(), idA, "old-a")
 	if err == nil || !strings.Contains(err.Error(), "still listed") {
 		t.Fatalf("err = %v, want still listed", err)
+	}
+}
+
+func TestRevokeByIDUnverifiedWhenListIncomplete(t *testing.T) {
+	c, f, _ := newRevokeFixture(t)
+	f.mu.Lock()
+	f.partial = true
+	f.mu.Unlock()
+	err := c.RevokeByID(context.Background(), idA, "old-a")
+	if err == nil || !strings.Contains(err.Error(), "unverified") {
+		t.Fatalf("err = %v, want unverified", err)
 	}
 }

@@ -82,6 +82,9 @@ func (c *Cloudflare) RevokeByID(ctx context.Context, id, name string) error {
 	if target.Name != name {
 		return fmt.Errorf("token %s is named %q, not %q: refusing", id, target.Name, name)
 	}
+	if len(target.Policies) == 0 {
+		return fmt.Errorf("token %s came back without policies, so a minter cannot be ruled out: refusing", id)
+	}
 	for _, p := range target.Policies {
 		for _, g := range p.PermissionGroups {
 			if strings.Contains(strings.ToLower(g.Name), "api tokens") {
@@ -130,9 +133,12 @@ func (c *Cloudflare) RevokeByID(ctx context.Context, id, name string) error {
 	if err := c.deleteToken(ctx, metaToken, id); err != nil {
 		return err
 	}
-	after, _, err := c.listTokens(ctx, metaToken)
+	after, complete, err := c.listTokens(ctx, metaToken)
 	if err != nil {
 		return fmt.Errorf("token delete sent but the list could not be read back: %w", err)
+	}
+	if !complete {
+		return fmt.Errorf("token delete sent but the list is incomplete, so the revoke is unverified")
 	}
 	for _, t := range after {
 		if t.ID == id {
