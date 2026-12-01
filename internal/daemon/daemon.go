@@ -45,6 +45,34 @@ var ErrReloadRequiresUnlock = errors.New("daemon is locked; run 'wicket unlock' 
 // cuts that several-fold without stampeding sops/age with ~93 processes.
 const providerLoadWorkers = 4
 
+// Token grooming cadence. Grooming used to run only after a Cloudflare mint
+// failed at the account's ~50-token cap, so dead tokens piled up to the cap
+// before anything reclaimed them, and retired long-lived tokens were never
+// reclaimed at all. Now every provider that can groom is groomed shortly after
+// the daemon is ready and then on this interval.
+const (
+	groomFirstDelay = time.Minute
+	groomInterval   = time.Hour
+	groomTimeout    = 2 * time.Minute
+)
+
+// groomer is implemented by providers that can reclaim their own stale tokens
+// (Cloudflare). Groom must never touch credentials the provider did not mint.
+type groomer interface {
+	Groom(ctx context.Context) (int, error)
+}
+
+// retirer is implemented by providers that mint long-lived tokens per
+// consumer (Cloudflare): Retire revokes every older token for scope/consumer,
+// keeping the newest.
+type retirer interface {
+	Retire(ctx context.Context, scope, consumer string) ([]provider.RetiredToken, error)
+}
+
+// LedgerFileName is the long-lived Cloudflare token ledger, kept next to the
+// audit log. It holds token ids and names only, never token values.
+const LedgerFileName = "cloudflare-long-lived.json"
+
 // Daemon is the main wicket daemon process. It manages the Unix socket
 // listener, provider registry, audit logging, and lifecycle (lock/unlock/stop).
 type Daemon struct {
@@ -59,6 +87,11 @@ type Daemon struct {
 	auditor   *audit.Logger
 	notifier  *notify.Notifier
 	cache     *tokenCache
+	// ledger records the long-lived Cloudflare tokens this daemon minted, so
+	// retired ones can be revoked (see provider.Ledger).
+	ledger *provider.Ledger
+	// groomEvery overrides groomInterval (tests).
+	groomEvery time.Duration
 
 	// State tracking
 	startTime    time.Time
@@ -107,6 +140,7 @@ func New(cfg *config.Config) (*Daemon, error) {
 		auditor:   auditor,
 		notifier:  notify.NewNotifier(cfg.NtfyTopic),
 		cache:     newTokenCache(),
+		ledger:    provider.NewLedger(filepath.Join(filepath.Dir(cfg.AuditLog), LedgerFileName)),
 		startTime: time.Now(),
 		ready:     make(chan struct{}),
 		ctx:       ctx,
@@ -233,7 +267,9 @@ func (d *Daemon) initProvider(name string, pcfg config.ProviderConfig) (provider
 				AccountIDs:  scopeCfg.AccountIDs,
 			}
 		}
-		return provider.NewCloudflare(name, metaToken, pcfg.DefaultTTL.Duration, cfConfig), nil
+		cf := provider.NewCloudflare(name, metaToken, pcfg.DefaultTTL.Duration, cfConfig)
+		cf.SetLedger(d.ledger)
+		return cf, nil
 
 	case "github":
 		privateKey, err := d.coffer.Get(pcfg.PrivateKey)
@@ -435,6 +471,9 @@ func (d *Daemon) run(loadAtStartup bool) error {
 		d.markReady(nil)
 	}
 
+	// Periodic token grooming (see groomInterval).
+	go d.groomLoop()
+
 	// Accept loop
 	go func() {
 		for {
@@ -605,6 +644,10 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 		d.handleUnlock(conn)
 	case "reload":
 		d.handleReload(conn)
+	case "retire":
+		d.handleRetire(conn, &req, peer)
+	case "tokens":
+		d.handleTokens(conn, &req, peer)
 	default:
 		writeJSON(conn, protocol.ErrorResponse{
 			Error: fmt.Sprintf("unknown action: %q", req.Action),
@@ -787,6 +830,208 @@ func (d *Daemon) handleGet(conn net.Conn, req *protocol.Request, peer *PeerInfo)
 		Scope:     token.Scope,
 		Type:      token.Type,
 	})
+}
+
+// groomLoop grooms every groomer provider once groomFirstDelay after the
+// daemon is ready, then every groomInterval, until shutdown.
+func (d *Daemon) groomLoop() {
+	select {
+	case <-d.ready:
+	case <-d.ctx.Done():
+		return
+	}
+	if d.startupErr != nil {
+		return
+	}
+	every := d.groomEvery
+	if every <= 0 {
+		every = groomInterval
+	}
+	first := groomFirstDelay
+	if first > every {
+		first = every
+	}
+	timer := time.NewTimer(first)
+	defer timer.Stop()
+	for {
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-timer.C:
+		}
+		d.GroomAll()
+		timer.Reset(every)
+	}
+}
+
+// GroomAll runs Groom on every loaded provider that supports it. It does
+// nothing while the daemon is locked (credentials are zeroed then). Errors are
+// logged per provider and never stop the sweep.
+func (d *Daemon) GroomAll() int {
+	if d.locked.Load() {
+		return 0
+	}
+	d.pmu.RLock()
+	var gs []groomer
+	for _, p := range d.providers {
+		if g, ok := p.(groomer); ok {
+			gs = append(gs, g)
+		}
+	}
+	d.pmu.RUnlock()
+
+	total := 0
+	for _, g := range gs {
+		if d.ctx.Err() != nil {
+			break
+		}
+		ctx, cancel := context.WithTimeout(d.ctx, groomTimeout)
+		n, err := g.Groom(ctx)
+		cancel()
+		name := ""
+		if p, ok := g.(provider.TokenProvider); ok {
+			name = p.Name()
+		}
+		if err != nil {
+			slog.Warn("token grooming failed", "provider", name, "error", err)
+			continue
+		}
+		if n > 0 {
+			slog.Info("groomed tokens", "provider", name, "removed", n)
+		}
+		total += n
+	}
+	d.warnOrphanLedgerEntries()
+	return total
+}
+
+// handleRetire retires the older long-lived tokens for one
+// provider/scope/consumer once the operator confirms the newest is in place.
+// It is audited like a get.
+func (d *Daemon) handleRetire(conn net.Conn, req *protocol.Request, peer *PeerInfo) {
+	consumer, _ := req.Options[protocol.RetireRequestConsumer].(string)
+	fail := func(code, msg string) {
+		d.auditor.Log(audit.Entry{
+			Timestamp: time.Now().UTC(), Action: "retire", Provider: req.Provider, Scope: req.Scope,
+			CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary,
+			Success: false, Error: msg,
+		})
+		writeJSON(conn, protocol.ErrorResponse{Error: msg, Code: code})
+	}
+	if d.locked.Load() {
+		fail(protocol.ErrLocked, "daemon locked")
+		return
+	}
+	if req.Provider == "" || req.Scope == "" || consumer == "" {
+		fail(protocol.ErrInvalidRequest, "provider, scope and consumer are required for 'retire'")
+		return
+	}
+	d.pmu.RLock()
+	p, ok := d.providers[req.Provider]
+	d.pmu.RUnlock()
+	if !ok {
+		fail(protocol.ErrProviderNotFound, fmt.Sprintf("provider %q not configured", req.Provider))
+		return
+	}
+	r, ok := p.(retirer)
+	if !ok {
+		fail(protocol.ErrInvalidRequest, fmt.Sprintf("provider %q does not issue long-lived tokens", req.Provider))
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, 25*time.Second)
+	defer cancel()
+	retired, err := r.Retire(ctx, req.Scope, consumer)
+	if err != nil {
+		fail(protocol.ErrInternalError, fmt.Sprintf("retire failed: %v", err))
+		return
+	}
+	resp := protocol.RetireResponse{Retired: []protocol.RetiredToken{}}
+	for _, t := range retired {
+		resp.Retired = append(resp.Retired, protocol.RetiredToken{ID: t.ID, Name: t.Name, Revoked: t.Revoked})
+	}
+	d.auditor.Log(audit.Entry{
+		Timestamp: time.Now().UTC(), Action: "retire", Provider: req.Provider, Scope: req.Scope,
+		CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary, Success: true,
+	})
+	writeJSON(conn, resp)
+}
+
+// tokenLister is implemented by providers that can list their root
+// credential's tokens (Cloudflare). Metadata only, never values.
+type tokenLister interface {
+	ListTokens(ctx context.Context) ([]provider.TokenInfo, bool, error)
+}
+
+// handleTokens lists the Cloudflare user tokens visible to one provider's
+// root credential (id, name, status, expiry, ledger marks). Read-only; it
+// mints nothing, so it is the way to count against the ~50-token cap.
+func (d *Daemon) handleTokens(conn net.Conn, req *protocol.Request, peer *PeerInfo) {
+	fail := func(code, msg string) {
+		d.auditor.Log(audit.Entry{
+			Timestamp: time.Now().UTC(), Action: "tokens", Provider: req.Provider,
+			CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary,
+			Success: false, Error: msg,
+		})
+		writeJSON(conn, protocol.ErrorResponse{Error: msg, Code: code})
+	}
+	if d.locked.Load() {
+		fail(protocol.ErrLocked, "daemon locked")
+		return
+	}
+	d.pmu.RLock()
+	p, ok := d.providers[req.Provider]
+	d.pmu.RUnlock()
+	if !ok {
+		fail(protocol.ErrProviderNotFound, fmt.Sprintf("provider %q not configured", req.Provider))
+		return
+	}
+	lister, ok := p.(tokenLister)
+	if !ok {
+		fail(protocol.ErrInvalidRequest, fmt.Sprintf("provider %q cannot list tokens", req.Provider))
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, 25*time.Second)
+	defer cancel()
+	list, complete, err := lister.ListTokens(ctx)
+	if err != nil {
+		fail(protocol.ErrInternalError, fmt.Sprintf("token list failed: %v", err))
+		return
+	}
+	resp := protocol.TokensResponse{Tokens: []protocol.TokenMeta{}, Complete: complete}
+	for _, t := range list {
+		resp.Tokens = append(resp.Tokens, protocol.TokenMeta{
+			ID: t.ID, Name: t.Name, Status: t.Status, ExpiresOn: t.ExpiresOn,
+			Ledgered: t.Ledgered, Consumer: t.Consumer, Retired: t.Retired,
+		})
+	}
+	d.auditor.Log(audit.Entry{
+		Timestamp: time.Now().UTC(), Action: "tokens", Provider: req.Provider,
+		CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary, Success: true,
+	})
+	writeJSON(conn, resp)
+}
+
+// warnOrphanLedgerEntries logs ledger entries whose provider is no longer
+// loaded (removed from config.yaml). Their tokens may still sit in a GitHub or
+// Worker secret, so they are NOT revoked automatically (review D5): the
+// operator rotates the consumer, then revokes them by hand.
+func (d *Daemon) warnOrphanLedgerEntries() {
+	if d.ledger == nil {
+		return
+	}
+	entries, err := d.ledger.Entries("")
+	if err != nil || len(entries) == 0 {
+		return
+	}
+	d.pmu.RLock()
+	defer d.pmu.RUnlock()
+	for _, e := range entries {
+		if _, ok := d.providers[e.Provider]; !ok {
+			slog.Warn("long-lived token ledger entry for a provider that is no longer configured; not revoking automatically",
+				"provider", e.Provider, "scope", e.Scope, "consumer", e.Consumer, "token_name", e.Name, "token_id", e.ID,
+				"expires_at", e.ExpiresAt.Format(time.RFC3339))
+		}
+	}
 }
 
 // handleStatus returns the current daemon status.

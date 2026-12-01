@@ -105,3 +105,29 @@ func TestNoChangeLine(t *testing.T) {
 		t.Errorf("changes reported but closing line = %q", got)
 	}
 }
+
+func TestParseGetArgs(t *testing.T) {
+	target, opts, err := parseGetArgs([]string{"cloudflare/fleet-read"})
+	if err != nil || target != "cloudflare/fleet-read" || opts != nil {
+		t.Fatalf("plain: %q %v %v; want no options so the request stays cacheable", target, opts, err)
+	}
+	target, opts, err = parseGetArgs([]string{"--long-lived", "cloudflare-ci/deploy", "--ttl", "720h"})
+	if err != nil || target != "cloudflare-ci/deploy" || opts["long_lived"] != true || opts["ttl"] != "720h" {
+		t.Fatalf("flags: %q %v %v", target, opts, err)
+	}
+	_, opts, err = parseGetArgs([]string{"--long-lived", "--consumer", "gh:o/r", "a/b"})
+	if err != nil || opts["consumer"] != "gh:o/r" {
+		t.Fatalf("--consumer: %v %v", opts, err)
+	}
+	if _, opts, _ = parseGetArgs([]string{"--consumer=worker:x", "a/b"}); opts["consumer"] != "worker:x" {
+		t.Fatalf("--consumer=: %v", opts)
+	}
+	if _, opts, _ = parseGetArgs([]string{"--ttl=5m", "a/b"}); opts["ttl"] != "5m" {
+		t.Fatalf("--ttl=: %v", opts)
+	}
+	for _, bad := range [][]string{{}, {"--ttl"}, {"--consumer"}, {"--bogus", "a/b"}, {"a/b", "c/d"}} {
+		if _, _, err := parseGetArgs(bad); err == nil {
+			t.Errorf("parseGetArgs(%q) accepted bad input", bad)
+		}
+	}
+}

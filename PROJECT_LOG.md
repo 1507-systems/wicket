@@ -1,6 +1,19 @@
 <!-- summary: Local credential broker daemon — exchanges root secrets from Coffer for short-lived scoped tokens via Unix socket. -->
 # Wicket -- Project Log
 
+## 2026-12-01
+
+### Long-lived Cloudflare tokens: opt-in per consumer, 90-day cap, ledger, explicit retire
+
+- Problem: four providers (`cloudflare-acme`, `-drift-guard`, `-hk-ci`, `-ci`) had `default_ttl: 8760h`. The token cache is in memory only, so any get after a restart, lock or config reload minted a new year-long token and the old one was never revoked; grooming only removed EXPIRED tokens and only after a failed mint. Audit logs showed 38 year-long wicket tokens (Verve 28, Wiles 10) against the ~50 cap; count 43/50 on 2026-12-01. Most recent mints were ad-hoc agent reads using `cloudflare-drift-guard/workers-read` (Cortex ext:reference_cf_api_token_cap_exhaustion, recurrence_root_cause_2026-12-01).
+- A get on a scope whose TTL is over 24h is now refused unless the request carries `long_lived: true` (`wicket get --long-lived --consumer NAME`). `--ttl` (new CLI flag) can shorten it to an ordinary token.
+- `default_ttl` is clamped to 90 days.
+- Long-lived mints are recorded (consumer, ids and names only) in `~/.config/wicket/cloudflare-long-lived.json`. Fail closed: no ledger, unreadable ledger, failed write or missing token id means no long-lived token is handed out (a missing id leaves the ledger untouched).
+- Minting never revokes anything. `wicket retire <provider>/<scope> --consumer NAME` (new action) revokes this host's older tokens for that consumer once the operator has pushed the newest. The first draft superseded on every mint per provider/scope with a 24h timer; review of #36 (D1) showed that kills live tokens when one scope feeds several repos (`cloudflare-hk-ci/deploy`) or a minted value is never pushed. Long-lived mints and retires are serialized per provider (D3). The groom warns (never revokes) about consumers with several unretired tokens and ledger entries for removed providers (D5). D4 (one token list per provider sharing the root credential, ~5 list calls/hour) was left as is: cheap and harmless.
+- `wicket tokens <provider> [--json]` (new, read-only action): lists the root credential owner's Cloudflare user tokens (id, name, status, expiry, ledger consumer; never values) without minting, so the ~50-token cap can be counted through wicket instead of reading the minter from coffer.
+- Grooming now runs 1 minute after the daemon is ready and hourly, not only after a failed mint.
+- The ~38 pre-existing year-long tokens are NOT in any ledger and are never touched automatically: revoking them is an operator decision with per-token consumer proof.
+
 ## 2026-11-30
 
 ### `wicket reload` reports scope and setting changes (issue 204d4ea2)
