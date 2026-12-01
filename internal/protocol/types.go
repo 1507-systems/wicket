@@ -7,7 +7,7 @@ import "time"
 
 // Request represents a client request sent over the Unix socket.
 type Request struct {
-	Action   string         `json:"action"`             // "get", "status", "providers", "audit", "lock", "unlock", "reload", "retire"
+	Action   string         `json:"action"`             // "get", "status", "providers", "audit", "lock", "unlock", "reload", "retire", "tokens"
 	Provider string         `json:"provider,omitempty"` // required for "get"
 	Scope    string         `json:"scope,omitempty"`    // required for "get"
 	Options  map[string]any `json:"options,omitempty"`  // provider-specific overrides
@@ -37,6 +37,24 @@ type RetiredToken struct {
 // RetireResponse is returned by the "retire" action.
 type RetireResponse struct {
 	Retired []RetiredToken `json:"retired"`
+}
+
+// TokenMeta is one Cloudflare user token's metadata for the "tokens" action.
+// It never carries a token value.
+type TokenMeta struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Status    string `json:"status"`
+	ExpiresOn string `json:"expires_on,omitempty"`
+	Ledgered  bool   `json:"ledgered,omitempty"`
+	Consumer  string `json:"consumer,omitempty"`
+	Retired   bool   `json:"retired,omitempty"`
+}
+
+// TokensResponse is returned by the "tokens" action.
+type TokensResponse struct {
+	Tokens   []TokenMeta `json:"tokens"`
+	Complete bool        `json:"complete"`
 }
 
 // ErrorResponse represents an error from the daemon.

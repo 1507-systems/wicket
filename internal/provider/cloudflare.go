@@ -378,6 +378,50 @@ func (c *Cloudflare) Retire(ctx context.Context, scope, consumer string) ([]Reti
 	return out, nil
 }
 
+// TokenInfo is a token's metadata from Cloudflare's list (never a value).
+type TokenInfo struct {
+	ID, Name, Status, ExpiresOn string
+	// Consumer is set when this daemon's ledger holds the token.
+	Consumer string
+	Ledgered bool
+	Retired  bool
+}
+
+// ListTokens returns the metadata of every user token the root credential's
+// owner holds (the ~50-token cap counts all of them), marking the ones in
+// this daemon's ledger. Read-only. complete is false when Cloudflare reported
+// more tokens than one page returned.
+func (c *Cloudflare) ListTokens(ctx context.Context) ([]TokenInfo, bool, error) {
+	c.mu.RLock()
+	metaToken := c.metaToken
+	ledger := c.ledger
+	c.mu.RUnlock()
+	if metaToken == "" {
+		return nil, false, errors.New("provider is closed (daemon locked?)")
+	}
+	tokens, complete, err := c.listTokens(ctx, metaToken)
+	if err != nil {
+		return nil, false, err
+	}
+	byID := map[string]LedgerEntry{}
+	if ledger != nil {
+		if es, err := ledger.Entries(""); err == nil {
+			for _, e := range es {
+				byID[e.ID] = e
+			}
+		}
+	}
+	out := make([]TokenInfo, 0, len(tokens))
+	for _, t := range tokens {
+		ti := TokenInfo{ID: t.ID, Name: t.Name, Status: t.Status, ExpiresOn: t.ExpiresOn}
+		if e, ok := byID[t.ID]; ok && e.Name == t.Name {
+			ti.Ledgered, ti.Consumer, ti.Retired = true, e.Consumer, e.RevokeAfter != nil
+		}
+		out = append(out, ti)
+	}
+	return out, complete, nil
+}
+
 // mintToken performs the raw token-creation call and returns the token value
 // and its Cloudflare id. Split out of GetToken so a failed mint can be retried
 // after grooming.

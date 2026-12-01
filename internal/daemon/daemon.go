@@ -646,6 +646,8 @@ func (d *Daemon) handleConnection(conn net.Conn) {
 		d.handleReload(conn)
 	case "retire":
 		d.handleRetire(conn, &req, peer)
+	case "tokens":
+		d.handleTokens(conn, &req, peer)
 	default:
 		writeJSON(conn, protocol.ErrorResponse{
 			Error: fmt.Sprintf("unknown action: %q", req.Action),
@@ -949,6 +951,61 @@ func (d *Daemon) handleRetire(conn net.Conn, req *protocol.Request, peer *PeerIn
 	}
 	d.auditor.Log(audit.Entry{
 		Timestamp: time.Now().UTC(), Action: "retire", Provider: req.Provider, Scope: req.Scope,
+		CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary, Success: true,
+	})
+	writeJSON(conn, resp)
+}
+
+// tokenLister is implemented by providers that can list their root
+// credential's tokens (Cloudflare). Metadata only, never values.
+type tokenLister interface {
+	ListTokens(ctx context.Context) ([]provider.TokenInfo, bool, error)
+}
+
+// handleTokens lists the Cloudflare user tokens visible to one provider's
+// root credential (id, name, status, expiry, ledger marks). Read-only; it
+// mints nothing, so it is the way to count against the ~50-token cap.
+func (d *Daemon) handleTokens(conn net.Conn, req *protocol.Request, peer *PeerInfo) {
+	fail := func(code, msg string) {
+		d.auditor.Log(audit.Entry{
+			Timestamp: time.Now().UTC(), Action: "tokens", Provider: req.Provider,
+			CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary,
+			Success: false, Error: msg,
+		})
+		writeJSON(conn, protocol.ErrorResponse{Error: msg, Code: code})
+	}
+	if d.locked.Load() {
+		fail(protocol.ErrLocked, "daemon locked")
+		return
+	}
+	d.pmu.RLock()
+	p, ok := d.providers[req.Provider]
+	d.pmu.RUnlock()
+	if !ok {
+		fail(protocol.ErrProviderNotFound, fmt.Sprintf("provider %q not configured", req.Provider))
+		return
+	}
+	lister, ok := p.(tokenLister)
+	if !ok {
+		fail(protocol.ErrInvalidRequest, fmt.Sprintf("provider %q cannot list tokens", req.Provider))
+		return
+	}
+	ctx, cancel := context.WithTimeout(d.ctx, 25*time.Second)
+	defer cancel()
+	list, complete, err := lister.ListTokens(ctx)
+	if err != nil {
+		fail(protocol.ErrInternalError, fmt.Sprintf("token list failed: %v", err))
+		return
+	}
+	resp := protocol.TokensResponse{Tokens: []protocol.TokenMeta{}, Complete: complete}
+	for _, t := range list {
+		resp.Tokens = append(resp.Tokens, protocol.TokenMeta{
+			ID: t.ID, Name: t.Name, Status: t.Status, ExpiresOn: t.ExpiresOn,
+			Ledgered: t.Ledgered, Consumer: t.Consumer, Retired: t.Retired,
+		})
+	}
+	d.auditor.Log(audit.Entry{
+		Timestamp: time.Now().UTC(), Action: "tokens", Provider: req.Provider,
 		CallerPID: peer.PID, CallerUID: peer.UID, CallerBinary: peer.Binary, Success: true,
 	})
 	writeJSON(conn, resp)

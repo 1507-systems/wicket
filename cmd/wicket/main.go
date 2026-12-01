@@ -1,7 +1,7 @@
 // Package main is the CLI entry point for wicket, a credential broker daemon.
 // The wicket binary acts as both the daemon and the client. The first argument
 // determines the subcommand: start, stop, status, get, lock, unlock, reload,
-// retire, audit, providers, version.
+// retire, tokens, audit, providers, version.
 package main
 
 import (
@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/1507-systems/wicket/internal/config"
 	"github.com/1507-systems/wicket/internal/daemon"
@@ -54,6 +55,8 @@ func main() {
 		cmdReload()
 	case "retire":
 		cmdRetire()
+	case "tokens":
+		cmdTokens()
 	case "audit":
 		cmdAudit()
 	case "providers":
@@ -94,6 +97,9 @@ Usage:
   wicket retire <provider>/<scope> --consumer NAME
                                     After pushing the newest long-lived token to NAME,
                                     revoke the older ones this host minted for NAME
+  wicket tokens <provider> [--json] List the Cloudflare user tokens the provider's root
+                                    credential sees (ids, names, expiry; never values;
+                                    mints nothing). Counts against the ~50-token cap
   wicket lock                       Immediately lock the daemon
   wicket unlock                     Unlock the daemon (re-reads coffer if it was locked)
   wicket reload                     Re-read config.yaml + coffer in place (requires unlocked)
@@ -291,6 +297,59 @@ func cmdRetire() {
 		}
 		fmt.Printf("%s  %s  %s\n", t.ID, t.Name, state)
 	}
+}
+
+// cmdTokens lists Cloudflare user tokens (metadata only) without minting.
+func cmdTokens() {
+	var providerName string
+	asJSON := false
+	for _, a := range os.Args[2:] {
+		switch {
+		case a == "--json":
+			asJSON = true
+		case strings.HasPrefix(a, "-") || providerName != "":
+			fatal("usage: wicket tokens <provider> [--json]")
+		default:
+			providerName = a
+		}
+	}
+	if providerName == "" {
+		fatal("usage: wicket tokens <provider> [--json]")
+	}
+	client := protocol.NewClient(config.DefaultSocketPath())
+	client.Timeout = 30 * time.Second
+	raw, err := client.SendAndCheck(&protocol.Request{Action: "tokens", Provider: providerName})
+	if err != nil {
+		if strings.Contains(err.Error(), protocol.ErrLocked) {
+			fmt.Fprintf(os.Stderr, "wicket: daemon is locked; run 'wicket unlock' first\n")
+			os.Exit(2)
+		}
+		fatal("tokens failed: %v", err)
+	}
+	var resp protocol.TokensResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		fatal("could not parse response: %v", err)
+	}
+	if asJSON {
+		b, _ := json.MarshalIndent(resp, "", "  ")
+		fmt.Println(string(b))
+		return
+	}
+	for _, t := range resp.Tokens {
+		mark := ""
+		if t.Ledgered {
+			mark = "  ledger consumer=" + t.Consumer
+			if t.Retired {
+				mark += " retired"
+			}
+		}
+		fmt.Printf("%s  %-8s  %-25s  %s%s\n", t.ID, t.Status, t.ExpiresOn, t.Name, mark)
+	}
+	more := ""
+	if !resp.Complete {
+		more = " (incomplete: Cloudflare reported more than one page)"
+	}
+	fmt.Fprintf(os.Stderr, "wicket: %d tokens%s\n", len(resp.Tokens), more)
 }
 
 // parseGetArgs parses `get [--long-lived] [--ttl DURATION] <provider>/<scope>`

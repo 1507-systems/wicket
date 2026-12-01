@@ -145,3 +145,38 @@ func TestHandleRetire(t *testing.T) {
 		t.Errorf("locked: %v, want LOCKED", raw)
 	}
 }
+
+type listingProvider struct{ fakeProvider }
+
+func (l *listingProvider) ListTokens(ctx context.Context) ([]provider.TokenInfo, bool, error) {
+	return []provider.TokenInfo{{ID: "a", Name: "wicket-x", Status: "active"}}, true, nil
+}
+
+func TestHandleTokens(t *testing.T) {
+	d := newTestDaemon(t)
+	d.providers["cf"] = &listingProvider{}
+	d.providers["plain"] = &fakeProvider{ttl: time.Hour}
+	call := func(name string) map[string]any {
+		server, client := net.Pipe()
+		defer client.Close()
+		go func() {
+			defer server.Close()
+			d.handleTokens(server, &protocol.Request{Action: "tokens", Provider: name}, testPeer())
+		}()
+		var raw map[string]any
+		if err := json.NewDecoder(client).Decode(&raw); err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	if raw := call("cf"); raw["complete"] != true || len(raw["tokens"].([]any)) != 1 {
+		t.Fatalf("tokens: %v", raw)
+	}
+	if raw := call("plain"); raw["code"] != protocol.ErrInvalidRequest {
+		t.Fatalf("non-lister: %v", raw)
+	}
+	d.locked.Store(true)
+	if raw := call("cf"); raw["code"] != protocol.ErrLocked {
+		t.Fatalf("locked: %v", raw)
+	}
+}

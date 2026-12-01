@@ -396,6 +396,7 @@ wicket get cloudflare/dns             # Short-lived Cloudflare DNS token
 wicket get --ttl 5m cloudflare/dns    # Shorter than the provider default (never longer)
 wicket get --long-lived --consumer gh:OWNER/REPO cloudflare-ci/deploy  # Long-lived (>24h) token for one standing secret (see below)
 wicket retire cloudflare-ci/deploy --consumer gh:OWNER/REPO  # After pushing it: revoke this host's older tokens for that consumer
+wicket tokens cloudflare              # List Cloudflare user tokens (metadata only, mints nothing): the cap count
 wicket get github/repos               # GitHub App installation token
 wicket get tailscale/api              # Tailscale OAuth access token
 wicket get zoho/crm                   # Zoho OAuth access token

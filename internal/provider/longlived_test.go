@@ -454,3 +454,23 @@ func TestShortTokensAreNotLedgered(t *testing.T) {
 		t.Fatalf("ledger = %+v, want empty", es)
 	}
 }
+
+func TestListTokensMarksLedgeredAndMintsNothing(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	c.GetToken(context.Background(), "deploy", longFor("gh:o/site")) // id-1
+	f.mu.Lock()
+	f.live = append(f.live, cfTokenMeta{ID: "minter", Name: "token-creator", Status: "active"})
+	mintsBefore := f.mints
+	f.mu.Unlock()
+
+	list, complete, err := c.ListTokens(context.Background())
+	if err != nil || !complete || len(list) != 2 {
+		t.Fatalf("list = %+v complete=%v err=%v", list, complete, err)
+	}
+	if !list[0].Ledgered || list[0].Consumer != "gh:o/site" || list[1].Ledgered {
+		t.Fatalf("ledger marks wrong: %+v", list)
+	}
+	if f.mints != mintsBefore || len(f.deleted) != 0 {
+		t.Fatalf("listing minted or deleted: mints %d->%d deleted %v", mintsBefore, f.mints, f.deleted)
+	}
+}
