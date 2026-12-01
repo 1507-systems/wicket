@@ -13,9 +13,12 @@
 //     --long-lived`); a plain get on such a scope is refused, so an ad-hoc
 //     read can no longer mint a long-lived token on every call;
 //   - no TTL exceeds cfMaxTTL (90 days), whatever config.yaml says;
-//   - each one is recorded in the Ledger, and minting a new one for the same
-//     provider/scope supersedes the previous one, which Groom revokes after
-//     cfSupersedeGrace.
+//   - each one is minted for a named consumer (the "consumer" option,
+//     `--consumer`) and recorded in the Ledger;
+//   - minting never revokes anything. Once the operator has pushed the new
+//     value, `wicket retire <provider>/<scope> --consumer X` retires the older
+//     tokens for that consumer and Groom revokes them. A token is only revoked
+//     after someone confirms its consumer has the replacement.
 package provider
 
 import (
@@ -27,6 +30,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -44,17 +48,26 @@ const (
 
 	// cfLongLivedThreshold separates routine tokens (cached, expire on their
 	// own within a day) from long-lived handoff tokens (explicit opt-in,
-	// ledgered, superseded ones revoked).
+	// ledgered per consumer, retired ones revoked).
 	cfLongLivedThreshold = 24 * time.Hour
 
-	// cfSupersedeGrace is how long a superseded long-lived token stays valid
-	// after its replacement is minted, so the caller can push the new value
-	// into the consumer (GitHub secret, Worker secret) before the old one dies.
-	cfSupersedeGrace = 24 * time.Hour
+	// cfUnretiredWarnAfter: when a consumer has more than one unretired
+	// long-lived token and the newest is older than this, grooming warns that
+	// `wicket retire` was probably forgotten.
+	cfUnretiredWarnAfter = 24 * time.Hour
 
 	// OptLongLived is the request option that authorizes a long-lived mint.
 	OptLongLived = "long_lived"
+	// OptConsumer names the consumer a long-lived token is minted for.
+	OptConsumer = "consumer"
 )
+
+// consumerRE is what a consumer name may look like: short, printable, no
+// spaces, e.g. "gh:1507-systems/hk-site" or "worker:infra-watchdog".
+var consumerRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,127}$`)
+
+// ValidConsumer reports whether s is an acceptable consumer name.
+func ValidConsumer(s string) bool { return consumerRE.MatchString(s) }
 
 // IsLongLivedTTL reports whether a Cloudflare TTL counts as long-lived.
 func IsLongLivedTTL(ttl time.Duration) bool { return ttl > cfLongLivedThreshold }
@@ -89,6 +102,9 @@ type Cloudflare struct {
 	ledger *Ledger
 	// now is the clock; overridable in tests.
 	now func() time.Time
+	// llMu serializes long-lived mints and retires on this provider, so two
+	// concurrent mints cannot interleave with a retire (review D3).
+	llMu sync.Mutex
 }
 
 // NewCloudflare creates a Cloudflare provider.
@@ -179,13 +195,21 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 	}
 
 	longLived := IsLongLivedTTL(ttl)
+	var consumer string
 	if longLived {
 		if !optionTrue(opts, OptLongLived) {
 			return nil, fmt.Errorf("scope %q of provider %q issues %s tokens, which are only for handing into a standing secret; "+
-				"pass --long-lived to mint one deliberately (it supersedes the previous one this host minted for the scope, "+
-				"which is revoked after %s), or use a short-TTL scope (or --ttl of %s or less) for ad-hoc work",
-				scope, c.name, ttl, cfSupersedeGrace, cfLongLivedThreshold)
+				"pass --long-lived --consumer <name> to mint one deliberately, or use a short-TTL scope "+
+				"(or --ttl of %s or less) for ad-hoc work",
+				scope, c.name, ttl, cfLongLivedThreshold)
 		}
+		consumer, _ = opts[OptConsumer].(string)
+		if !ValidConsumer(consumer) {
+			return nil, fmt.Errorf("a long-lived token must name the one consumer it is for: --consumer <name> "+
+				"(e.g. gh:OWNER/REPO, worker:NAME; letters, digits and ._:/@+- only, max 128), got %q", consumer)
+		}
+		c.llMu.Lock()
+		defer c.llMu.Unlock()
 		if ledger == nil {
 			return nil, fmt.Errorf("provider %q has no long-lived token ledger; refusing to mint an untracked %s token", c.name, ttl)
 		}
@@ -213,7 +237,7 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 		return nil, fmt.Errorf("failed to marshal token request: %w", err)
 	}
 
-	// Mint, and if it fails, groom this machine's own dead and superseded
+	// Mint, and if it fails, groom this machine's own dead and retired
 	// tokens and try ONCE more. Cloudflare caps user API tokens (~50) and
 	// EXPIRED tokens still count against that cap, so a mint-only client
 	// eventually wedges itself: every subsequent mint fails, and
@@ -246,32 +270,27 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 	tokType := "short-lived"
 	if longLived {
 		tokType = "long-lived"
-		superseded, lErr := ledger.Record(LedgerEntry{
-			Provider: c.name, Scope: scope, ID: id, Name: name,
+		// No id means the token can be neither tracked nor revoked: do not
+		// hand it out, and do not touch the ledger (review D2).
+		if id == "" {
+			slog.Error("cloudflare returned no id for a long-lived token; revoke it by hand",
+				"provider", c.name, "token_name", name)
+			return nil, errors.New("could not record long-lived token in ledger: cloudflare returned no token id")
+		}
+		if lErr := ledger.Record(LedgerEntry{
+			Provider: c.name, Scope: scope, Consumer: consumer, ID: id, Name: name,
 			IssuedAt: issuedAt, ExpiresAt: expiresOn,
-		}, cfSupersedeGrace)
-		if lErr != nil || id == "" {
+		}); lErr != nil {
 			// An untracked long-lived token is exactly the leak this ledger
 			// closes, so do not hand it out: revoke it and fail.
-			if id != "" {
-				if dErr := c.deleteToken(ctx, metaToken, id); dErr != nil {
-					slog.Error("could not revoke an unledgered long-lived token; revoke it by hand",
-						"provider", c.name, "token_name", name, "token_id", id, "error", dErr)
-				}
-			} else {
-				slog.Error("cloudflare returned no id for a long-lived token; revoke it by hand",
-					"provider", c.name, "token_name", name)
-			}
-			if lErr == nil {
-				lErr = errors.New("cloudflare returned no token id")
+			if dErr := c.deleteToken(ctx, metaToken, id); dErr != nil {
+				slog.Error("could not revoke an unledgered long-lived token; revoke it by hand",
+					"provider", c.name, "token_name", name, "token_id", id, "error", dErr)
 			}
 			return nil, fmt.Errorf("could not record long-lived token in ledger: %w", lErr)
 		}
-		for _, old := range superseded {
-			slog.Info("long-lived cloudflare token superseded; it will be revoked after the grace period",
-				"provider", c.name, "scope", scope, "token_name", old.Name, "token_id", old.ID,
-				"revoke_after", old.RevokeAfter.Format(time.RFC3339))
-		}
+		slog.Info("minted long-lived cloudflare token",
+			"provider", c.name, "scope", scope, "consumer", consumer, "token_name", name, "token_id", id)
 	}
 
 	c.mu.Lock()
@@ -299,6 +318,64 @@ func optionTrue(opts map[string]any, key string) bool {
 		return v == "true"
 	}
 	return false
+}
+
+// RetiredToken identifies a token Retire retired (never its value).
+type RetiredToken struct {
+	ID      string
+	Name    string
+	Revoked bool // false: retired, but the delete has not succeeded yet (the hourly groom retries)
+}
+
+// Retire retires every long-lived token this daemon minted for
+// scope/consumer except the newest, then grooms so they are revoked now. Call
+// it only after the newest token's value is in the consumer.
+func (c *Cloudflare) Retire(ctx context.Context, scope, consumer string) ([]RetiredToken, error) {
+	c.mu.RLock()
+	_, ok := c.config.Scopes[scope]
+	metaToken := c.metaToken
+	ledger := c.ledger
+	c.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("scope %q not configured for cloudflare provider %q", scope, c.name)
+	}
+	if !ValidConsumer(consumer) {
+		return nil, fmt.Errorf("invalid consumer %q", consumer)
+	}
+	if ledger == nil {
+		return nil, fmt.Errorf("provider %q has no long-lived token ledger", c.name)
+	}
+	if metaToken == "" {
+		return nil, errors.New("provider is closed (daemon locked?)")
+	}
+	c.llMu.Lock()
+	defer c.llMu.Unlock()
+	retired, err := ledger.Retire(c.name, scope, consumer, c.now().UTC())
+	if err != nil {
+		return nil, err
+	}
+	if len(retired) == 0 {
+		return nil, nil
+	}
+	for _, e := range retired {
+		slog.Info("long-lived cloudflare token retired by operator",
+			"provider", c.name, "scope", scope, "consumer", consumer, "token_name", e.Name, "token_id", e.ID)
+	}
+	if _, gErr := c.groom(ctx, metaToken, ledger); gErr != nil {
+		slog.Warn("groom after retire failed; the hourly groom will retry", "provider", c.name, "error", gErr)
+	}
+	// Whatever is still in the ledger was not revoked yet.
+	remaining := map[string]bool{}
+	if es, err := ledger.Entries(c.name); err == nil {
+		for _, e := range es {
+			remaining[e.ID] = true
+		}
+	}
+	out := make([]RetiredToken, 0, len(retired))
+	for _, e := range retired {
+		out = append(out, RetiredToken{ID: e.ID, Name: e.Name, Revoked: !remaining[e.ID]})
+	}
+	return out, nil
 }
 
 // mintToken performs the raw token-creation call and returns the token value
@@ -435,7 +512,7 @@ func (c *Cloudflare) listTokens(ctx context.Context, metaToken string) ([]cfToke
 
 // Groom reclaims Cloudflare token slots: it deletes wicket's own dead tokens
 // and revokes the long-lived tokens this daemon minted and has since
-// superseded. It returns how many tokens it removed. The daemon runs it on a
+// retired. It returns how many tokens it removed. The daemon runs it on a
 // timer and after load; GetToken also runs it after a failed mint.
 func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 	c.mu.RLock()
@@ -463,8 +540,9 @@ func (c *Cloudflare) Groom(ctx context.Context) (int, error) {
 // unparseable or absent expires_on is left alone unless Cloudflare itself says
 // expired.
 //
-// 2. Superseded long-lived tokens. ONLY ids recorded in this daemon's ledger
-// (proof that this wicket minted them), ONLY once their RevokeAfter has passed,
+// 2. Retired long-lived tokens. ONLY ids recorded in this daemon's ledger
+// (proof that this wicket minted them), ONLY once `wicket retire` has set
+// their RevokeAfter and it has passed,
 // and ONLY when the live token with that id still carries the "wicket-" name
 // the ledger recorded. A token wicket did not mint is never in the ledger; the
 // root minter is never named "wicket-" and never in the ledger. Tokens a ledger
@@ -504,13 +582,13 @@ func (c *Cloudflare) groom(ctx context.Context, metaToken string, ledger *Ledger
 		pruned++
 	}
 
-	// 2. superseded long-lived tokens this daemon minted
+	// 2. retired long-lived tokens this daemon minted
 	if ledger == nil {
 		return pruned, nil
 	}
 	entries, err := ledger.Entries(c.name)
 	if err != nil {
-		slog.Warn("long-lived token ledger unreadable; skipping superseded-token revocation",
+		slog.Warn("long-lived token ledger unreadable; skipping retired-token revocation",
 			"provider", c.name, "error", err)
 		return pruned, nil
 	}
@@ -536,10 +614,10 @@ func (c *Cloudflare) groom(ctx context.Context, metaToken string, ledger *Ledger
 			continue
 		}
 		if err := c.deleteToken(ctx, metaToken, e.ID); err != nil {
-			slog.Warn("failed to revoke superseded long-lived token", "provider", c.name, "token", e.Name, "error", err)
+			slog.Warn("failed to revoke retired long-lived token", "provider", c.name, "token", e.Name, "error", err)
 			continue
 		}
-		slog.Info("revoked superseded long-lived cloudflare token",
+		slog.Info("revoked retired long-lived cloudflare token",
 			"provider", c.name, "scope", e.Scope, "token_name", e.Name, "token_id", e.ID)
 		drop = append(drop, e.ID)
 		pruned++
@@ -547,7 +625,38 @@ func (c *Cloudflare) groom(ctx context.Context, metaToken string, ledger *Ledger
 	if err := ledger.Remove(drop...); err != nil {
 		slog.Warn("could not update long-lived token ledger", "provider", c.name, "error", err)
 	}
+	warnUnretired(c.name, entries, drop, now)
 	return pruned, nil
+}
+
+// warnUnretired logs each provider/scope/consumer that still holds more than
+// one unretired long-lived token a day after the newest was minted: the
+// operator probably pushed the new value and forgot `wicket retire`. It only
+// warns; revoking without confirmation could kill a token still in use.
+func warnUnretired(providerName string, entries []LedgerEntry, dropped []string, now time.Time) {
+	gone := map[string]bool{}
+	for _, id := range dropped {
+		gone[id] = true
+	}
+	type key struct{ scope, consumer string }
+	count := map[key]int{}
+	newest := map[key]time.Time{}
+	for _, e := range entries {
+		if gone[e.ID] || e.RevokeAfter != nil {
+			continue
+		}
+		k := key{e.Scope, e.Consumer}
+		count[k]++
+		if e.IssuedAt.After(newest[k]) {
+			newest[k] = e.IssuedAt
+		}
+	}
+	for k, n := range count {
+		if n > 1 && now.Sub(newest[k]) > cfUnretiredWarnAfter {
+			slog.Warn("consumer holds several unretired long-lived tokens; after confirming the newest is in use, run wicket retire",
+				"provider", providerName, "scope", k.scope, "consumer", k.consumer, "tokens", n)
+		}
+	}
 }
 
 // groomGracePeriod keeps a just-minted token from being reaped by a concurrent

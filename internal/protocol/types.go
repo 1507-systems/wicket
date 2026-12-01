@@ -7,7 +7,7 @@ import "time"
 
 // Request represents a client request sent over the Unix socket.
 type Request struct {
-	Action   string         `json:"action"`             // "get", "status", "providers", "audit", "lock", "unlock", "reload"
+	Action   string         `json:"action"`             // "get", "status", "providers", "audit", "lock", "unlock", "reload", "retire"
 	Provider string         `json:"provider,omitempty"` // required for "get"
 	Scope    string         `json:"scope,omitempty"`    // required for "get"
 	Options  map[string]any `json:"options,omitempty"`  // provider-specific overrides
@@ -20,6 +20,23 @@ type Response struct {
 	Provider  string     `json:"provider,omitempty"`
 	Scope     string     `json:"scope,omitempty"`
 	Type      string     `json:"type,omitempty"` // "short-lived" or "passthrough"
+}
+
+// RetireRequestConsumer is the Options key naming the consumer for "retire".
+const RetireRequestConsumer = "consumer"
+
+// RetiredToken is one long-lived token a "retire" retired (id and name only,
+// never a value). Revoked is false when the delete has not succeeded yet; the
+// daemon's hourly groom retries it.
+type RetiredToken struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Revoked bool   `json:"revoked"`
+}
+
+// RetireResponse is returned by the "retire" action.
+type RetireResponse struct {
+	Retired []RetiredToken `json:"retired"`
 }
 
 // ErrorResponse represents an error from the daemon.

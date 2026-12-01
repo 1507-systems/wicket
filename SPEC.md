@@ -394,7 +394,8 @@ wicket reload                         # Re-read config.yaml + coffer in place: p
 wicket get <provider>/<scope>         # Request a token (prints to stdout)
 wicket get cloudflare/dns             # Short-lived Cloudflare DNS token
 wicket get --ttl 5m cloudflare/dns    # Shorter than the provider default (never longer)
-wicket get --long-lived cloudflare-ci/deploy  # Long-lived (>24h) Cloudflare token for a standing secret (see below)
+wicket get --long-lived --consumer gh:OWNER/REPO cloudflare-ci/deploy  # Long-lived (>24h) token for one standing secret (see below)
+wicket retire cloudflare-ci/deploy --consumer gh:OWNER/REPO  # After pushing it: revoke this host's older tokens for that consumer
 wicket get github/repos               # GitHub App installation token
 wicket get tailscale/api              # Tailscale OAuth access token
 wicket get zoho/crm                   # Zoho OAuth access token
@@ -474,28 +475,39 @@ type Token struct {
 | Token exchange | `POST https://api.cloudflare.com/client/v4/user/tokens` |
 | Token body | Policies array with permission groups + resource scoping, `expires_on` field |
 | Default TTL | 15 minutes; `default_ttl` per provider, clamped to 90 days (2160h) |
-| Cleanup | Hourly groom (and after a failed mint): deletes dead `wicket-*` tokens and revokes superseded long-lived tokens recorded in the ledger |
+| Cleanup | Hourly groom (and after a failed mint): deletes dead `wicket-*` tokens and revokes long-lived tokens `wicket retire` retired |
 
 **Long-lived tokens (TTL over 24h).** These exist only for consumers that cannot
 reach wicket (GitHub Actions secrets, Worker secrets, Caddy ACME), so:
 
 - A plain `wicket get` on such a scope is refused. Minting needs
-  `wicket get --long-lived <provider>/<scope>` (request option `long_lived: true`).
+  `wicket get --long-lived --consumer NAME <provider>/<scope>` (request options
+  `long_lived: true`, `consumer: NAME`), where NAME is the one place the value
+  goes, e.g. `gh:1507-systems/hk-site` or `worker:infra-watchdog`.
   `--ttl 24h` or less on the same scope gives an ordinary short token without the flag.
   Before this (2026-12-01) every get after a daemon restart minted a new year-long
   token and none was ever revoked: 38 of them sat against Cloudflare's ~50-token cap.
 - No TTL exceeds 90 days, whatever `default_ttl` says (operator directive
   2026-11-30: no year-long wicket tokens except the root minter).
 - Each one is recorded in `cloudflare-long-lived.json` next to the audit log
-  (provider, scope, token id, name, issued/expiry; never the value, mode 0600).
-  Minting a new one for the same provider/scope marks the previous one
-  superseded; the groom revokes it 24h later, after the caller has pushed the
-  new value to its consumer. If the ledger cannot be read or written, the mint
-  is refused (an unrecordable token is revoked at once).
-- The groom only ever revokes ids in this host's ledger, only when the live
-  token still carries the `wicket-` name the ledger recorded. It never touches
-  tokens it did not mint (other hosts', pre-ledger ones, human-named ones) or
-  the root minter. Long-lived tokens are never cached in the daemon.
+  (provider, scope, consumer, token id, name, issued/expiry; never the value,
+  mode 0600). If the ledger cannot be read or written, the mint is refused (an
+  unrecordable token is revoked at once; one Cloudflare returns without an id
+  is refused and the ledger is left untouched).
+- **Minting never revokes anything.** One scope often feeds several consumers
+  (`cloudflare-hk-ci/deploy` feeds three repos), and a mint whose value is
+  never pushed must not kill the token production uses. After pushing the new
+  value, the operator runs `wicket retire <provider>/<scope> --consumer NAME`:
+  every older token this host minted for that provider/scope/consumer is
+  revoked at once (the newest is kept). A delete that fails stays retired in
+  the ledger and the hourly groom retries it. The groom warns, without
+  revoking, when a consumer still holds several unretired tokens a day after
+  the newest was minted, and when the ledger holds tokens of a provider that is
+  no longer configured.
+- The groom only ever revokes retired ids in this host's ledger, only when the
+  live token still carries the `wicket-` name the ledger recorded. It never
+  touches tokens it did not mint (other hosts', pre-ledger ones, human-named
+  ones) or the root minter. Long-lived tokens are never cached in the daemon.
 
 **Scope configuration maps to Cloudflare permission groups:**
 

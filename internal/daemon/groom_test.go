@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
+	"net"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/1507-systems/wicket/internal/protocol"
 	"github.com/1507-systems/wicket/internal/provider"
 )
 
@@ -79,8 +82,66 @@ func TestLongLivedOptionBypassesCache(t *testing.T) {
 	d := newTestDaemon(t)
 	fp := &fakeProvider{ttl: 48 * time.Hour}
 	d.providers["fake"] = fp
-	callHandleGetOpts(t, d, "fake", "s", map[string]any{provider.OptLongLived: true})
+	callHandleGetOpts(t, d, "fake", "s", map[string]any{provider.OptLongLived: true, provider.OptConsumer: "gh:o/r"})
 	if d.cache.get("fake", "s", time.Now()) != nil {
 		t.Fatal("a long-lived token was cached")
+	}
+}
+
+// retiringProvider is a fakeProvider that also implements retirer.
+type retiringProvider struct {
+	fakeProvider
+	gotScope, gotConsumer string
+}
+
+func (r *retiringProvider) Retire(ctx context.Context, scope, consumer string) ([]provider.RetiredToken, error) {
+	r.gotScope, r.gotConsumer = scope, consumer
+	return []provider.RetiredToken{{ID: "id-1", Name: "wicket-x-s-1", Revoked: true}}, nil
+}
+
+func callHandleRetire(t *testing.T, d *Daemon, providerName, scope, consumer string) map[string]any {
+	t.Helper()
+	server, client := net.Pipe()
+	defer client.Close()
+	go func() {
+		defer server.Close()
+		opts := map[string]any{}
+		if consumer != "" {
+			opts[protocol.RetireRequestConsumer] = consumer
+		}
+		d.handleRetire(server, &protocol.Request{Action: "retire", Provider: providerName, Scope: scope, Options: opts}, testPeer())
+	}()
+	var raw map[string]any
+	if err := json.NewDecoder(client).Decode(&raw); err != nil {
+		t.Fatalf("decode retire response: %v", err)
+	}
+	return raw
+}
+
+func TestHandleRetire(t *testing.T) {
+	d := newTestDaemon(t)
+	r := &retiringProvider{}
+	d.providers["cf"] = r
+	d.providers["plain"] = &fakeProvider{ttl: time.Hour}
+
+	raw := callHandleRetire(t, d, "cf", "deploy", "gh:o/r")
+	if raw["error"] != nil || r.gotScope != "deploy" || r.gotConsumer != "gh:o/r" {
+		t.Fatalf("retire: %v (scope %q consumer %q)", raw, r.gotScope, r.gotConsumer)
+	}
+	if ret, _ := raw["retired"].([]any); len(ret) != 1 {
+		t.Fatalf("retired = %v, want one", raw["retired"])
+	}
+	if raw := callHandleRetire(t, d, "cf", "deploy", ""); raw["code"] != protocol.ErrInvalidRequest {
+		t.Errorf("missing consumer: %v, want INVALID_REQUEST", raw)
+	}
+	if raw := callHandleRetire(t, d, "plain", "s", "gh:o/r"); raw["code"] != protocol.ErrInvalidRequest {
+		t.Errorf("non-retirer: %v, want INVALID_REQUEST", raw)
+	}
+	if raw := callHandleRetire(t, d, "nope", "s", "gh:o/r"); raw["code"] != protocol.ErrProviderNotFound {
+		t.Errorf("unknown provider: %v, want PROVIDER_NOT_FOUND", raw)
+	}
+	d.locked.Store(true)
+	if raw := callHandleRetire(t, d, "cf", "deploy", "gh:o/r"); raw["code"] != protocol.ErrLocked {
+		t.Errorf("locked: %v, want LOCKED", raw)
 	}
 }

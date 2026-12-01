@@ -16,8 +16,17 @@ package provider
 // value: a credential at rest in a plain file is exactly what wicket exists to
 // avoid. Because the value is not kept, wicket cannot hand an old long-lived
 // token back out; what the ledger buys is (1) proof of which tokens this host
-// minted, so grooming can revoke superseded ones without ever touching a token
+// minted, so grooming can revoke retired ones without ever touching a token
 // wicket did not mint, and (2) a record of what is outstanding.
+//
+// WHO DECIDES A TOKEN IS DEAD
+// Minting never revokes anything. Each long-lived token is minted FOR a named
+// consumer (`--consumer gh:1507-systems/hk-site`), and an older token for that
+// same provider/scope/consumer is only retired when the operator says the new
+// value has reached the consumer (`wicket retire ... --consumer X`). One scope
+// commonly serves several consumers (cloudflare-hk-ci/deploy feeds the HK
+// site, POS and email repos), and a mint whose value is never pushed must not
+// kill the token production still uses (review of wicket#36, D1).
 
 import (
 	"encoding/json"
@@ -32,15 +41,18 @@ import (
 
 // LedgerEntry is one long-lived token this daemon minted.
 type LedgerEntry struct {
-	Provider  string    `json:"provider"`
-	Scope     string    `json:"scope"`
+	Provider string `json:"provider"`
+	Scope    string `json:"scope"`
+	// Consumer names the one place this token's value was handed to
+	// (e.g. "gh:1507-systems/hk-site", "worker:infra-watchdog").
+	Consumer  string    `json:"consumer,omitempty"`
 	ID        string    `json:"id"`   // Cloudflare token id (not secret)
 	Name      string    `json:"name"` // wicket-<provider>-<scope>-<unix>
 	IssuedAt  time.Time `json:"issued_at"`
 	ExpiresAt time.Time `json:"expires_at"`
-	// RevokeAfter is set when a newer token for the same provider/scope
-	// supersedes this one. Grooming revokes the token once this time passes;
-	// the gap lets the caller push the new value into its consumer first.
+	// RevokeAfter is set when `wicket retire` retires this token (a newer one
+	// for the same provider/scope/consumer was confirmed pushed). Grooming
+	// revokes the token once this time passes.
 	RevokeAfter *time.Time `json:"revoke_after,omitempty"`
 }
 
@@ -115,30 +127,56 @@ func (l *Ledger) Check() error {
 	return err
 }
 
-// Record adds a freshly minted token and marks every earlier, not yet
-// superseded entry for the same provider/scope as superseded, to be revoked
-// after grace. It returns the superseded entries.
-func (l *Ledger) Record(e LedgerEntry, grace time.Duration) ([]LedgerEntry, error) {
+// Record adds a freshly minted token. It never supersedes or revokes anything:
+// retiring older tokens is a separate, explicit step (Retire).
+func (l *Ledger) Record(e LedgerEntry) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entries, err := l.load()
+	if err != nil {
+		return err
+	}
+	entries = append(entries, e)
+	return l.save(entries)
+}
+
+// Retire marks every not-yet-retired entry for provider/scope/consumer EXCEPT
+// the newest one to be revoked at `at`, and returns the entries it marked.
+// The newest entry is the token the operator just confirmed is in the
+// consumer, so it is never retired by this call. With fewer than two entries
+// for the consumer it marks nothing.
+func (l *Ledger) Retire(providerName, scope, consumer string, at time.Time) ([]LedgerEntry, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	entries, err := l.load()
 	if err != nil {
 		return nil, err
 	}
-	revokeAt := e.IssuedAt.Add(grace)
-	var superseded []LedgerEntry
-	for i := range entries {
-		if entries[i].Provider == e.Provider && entries[i].Scope == e.Scope && entries[i].RevokeAfter == nil {
-			t := revokeAt
-			entries[i].RevokeAfter = &t
-			superseded = append(superseded, entries[i])
+	newest := -1
+	for i, e := range entries {
+		if e.Provider == providerName && e.Scope == scope && e.Consumer == consumer {
+			if newest < 0 || e.IssuedAt.After(entries[newest].IssuedAt) {
+				newest = i
+			}
 		}
 	}
-	entries = append(entries, e)
+	var retired []LedgerEntry
+	for i := range entries {
+		e := &entries[i]
+		if i == newest || e.Provider != providerName || e.Scope != scope || e.Consumer != consumer || e.RevokeAfter != nil {
+			continue
+		}
+		t := at
+		e.RevokeAfter = &t
+		retired = append(retired, *e)
+	}
+	if len(retired) == 0 {
+		return nil, nil
+	}
 	if err := l.save(entries); err != nil {
 		return nil, err
 	}
-	return superseded, nil
+	return retired, nil
 }
 
 // Entries returns a copy of every entry for providerName ("" for all).

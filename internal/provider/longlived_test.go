@@ -1,7 +1,7 @@
 package provider
 
 // Tests for long-lived Cloudflare tokens: opt-in only, capped at 90 days,
-// ledgered, and superseded ones revoked by Groom. The incident these pin:
+// ledgered per consumer, and only revoked after an explicit retire. The incident these pin:
 // 38 year-long wicket tokens filled the ~50-token cap because every get after
 // a daemon restart minted a new one and nothing revoked the old (Cortex
 // ext:reference_cf_api_token_cap_exhaustion, 2026-12-01).
@@ -104,7 +104,38 @@ func newLongLived(t *testing.T, ttl time.Duration) (*Cloudflare, *fakeCF, *Ledge
 	return c, f, l, &clock
 }
 
-func longOpt() map[string]any { return map[string]any{OptLongLived: true} }
+func longOpt() map[string]any { return longFor("gh:o/r") }
+
+func longFor(consumer string) map[string]any {
+	return map[string]any{OptLongLived: true, OptConsumer: consumer}
+}
+
+// rec writes a ledger entry directly, optionally already retired.
+func rec(t *testing.T, l *Ledger, e LedgerEntry, revokeAfter *time.Time) {
+	t.Helper()
+	e.RevokeAfter = revokeAfter
+	if err := l.Record(e); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestLongLivedRequiresConsumer(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	for _, opts := range []map[string]any{
+		{OptLongLived: true},
+		{OptLongLived: true, OptConsumer: ""},
+		{OptLongLived: true, OptConsumer: "has space"},
+		{OptLongLived: true, OptConsumer: "-leading-dash"},
+		{OptLongLived: true, OptConsumer: 7},
+	} {
+		if _, err := c.GetToken(context.Background(), "deploy", opts); err == nil || !strings.Contains(err.Error(), "--consumer") {
+			t.Errorf("opts %v: err = %v, want a refusal naming --consumer", opts, err)
+		}
+	}
+	if f.mints != 0 {
+		t.Fatalf("mints = %d, want 0", f.mints)
+	}
+}
 
 func TestConfiguredTTLAboveMaxIsClamped(t *testing.T) {
 	c := NewCloudflare("cf", "m", 8760*time.Hour, CloudflareConfig{})
@@ -175,10 +206,13 @@ func TestLongLivedRefusedWhenLedgerCorrupt(t *testing.T) {
 	}
 }
 
-func TestLongLivedMintIsLedgeredAndSupersedesPrevious(t *testing.T) {
+// Review D1: a mint must never schedule any other token for revocation. One
+// scope feeds several consumers, and a mint whose value is never pushed must
+// not kill the token production uses.
+func TestLongLivedMintIsLedgeredAndRevokesNothing(t *testing.T) {
 	c, f, l, clock := newLongLived(t, 8760*time.Hour)
 
-	tok1, err := c.GetToken(context.Background(), "deploy", longOpt())
+	tok1, err := c.GetToken(context.Background(), "deploy", longFor("gh:o/site"))
 	if err != nil {
 		t.Fatalf("first long-lived mint: %v", err)
 	}
@@ -190,19 +224,24 @@ func TestLongLivedMintIsLedgeredAndSupersedesPrevious(t *testing.T) {
 	}
 
 	*clock = clock.Add(time.Hour)
-	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err != nil {
+	if _, err := c.GetToken(context.Background(), "deploy", longFor("gh:o/site")); err != nil {
 		t.Fatalf("second long-lived mint: %v", err)
+	}
+	if _, err := c.GetToken(context.Background(), "deploy", longFor("gh:o/pos")); err != nil {
+		t.Fatalf("third long-lived mint: %v", err)
 	}
 
 	es, err := l.Entries("cf-ci")
-	if err != nil || len(es) != 2 {
-		t.Fatalf("ledger entries = %v (err %v), want 2", es, err)
+	if err != nil || len(es) != 3 {
+		t.Fatalf("ledger entries = %v (err %v), want 3", es, err)
 	}
-	if es[0].ID != "id-1" || es[0].RevokeAfter == nil || !es[0].RevokeAfter.Equal(clock.Add(cfSupersedeGrace)) {
-		t.Errorf("first entry = %+v, want id-1 superseded, revoke after %s", es[0], clock.Add(cfSupersedeGrace))
+	for _, e := range es {
+		if e.RevokeAfter != nil {
+			t.Errorf("entry %+v marked for revocation at mint time; minting must revoke nothing", e)
+		}
 	}
-	if es[1].ID != "id-2" || es[1].RevokeAfter != nil || !strings.HasPrefix(es[1].Name, "wicket-cf-ci-deploy-") {
-		t.Errorf("second entry = %+v, want id-2 current", es[1])
+	if es[0].Consumer != "gh:o/site" || es[2].Consumer != "gh:o/pos" || !strings.HasPrefix(es[1].Name, "wicket-cf-ci-deploy-") {
+		t.Errorf("entries = %+v, want consumers recorded", es)
 	}
 	b, _ := os.ReadFile(l.Path())
 	if strings.Contains(string(b), "secret-") {
@@ -211,15 +250,21 @@ func TestLongLivedMintIsLedgeredAndSupersedesPrevious(t *testing.T) {
 	if fi, _ := os.Stat(l.Path()); fi.Mode().Perm() != 0600 {
 		t.Errorf("ledger mode = %v, want 0600", fi.Mode().Perm())
 	}
-	if len(f.deleted) != 0 {
-		t.Errorf("deleted = %v at mint time, want none: revocation waits for the grace period", f.deleted)
+
+	// However long we wait, grooming alone never revokes an unretired token.
+	*clock = clock.Add(60 * 24 * time.Hour)
+	if n, err := c.Groom(context.Background()); err != nil || n != 0 || len(f.deleted) != 0 {
+		t.Fatalf("groom: n=%d err=%v deleted=%v, want nothing revoked without a retire", n, err, f.deleted)
 	}
 }
 
-func TestGroomRevokesSupersededOnlyAfterGrace(t *testing.T) {
+func TestRetireRevokesOnlyOlderTokensOfThatConsumer(t *testing.T) {
 	c, f, l, clock := newLongLived(t, 2160*time.Hour)
-	c.GetToken(context.Background(), "deploy", longOpt())
-	c.GetToken(context.Background(), "deploy", longOpt())
+	c.GetToken(context.Background(), "deploy", longFor("gh:o/site")) // id-1
+	*clock = clock.Add(time.Minute)
+	c.GetToken(context.Background(), "deploy", longFor("gh:o/pos")) // id-2
+	*clock = clock.Add(time.Minute)
+	c.GetToken(context.Background(), "deploy", longFor("gh:o/site")) // id-3
 
 	// Foreign tokens that must always survive: a valid wicket token not in
 	// the ledger (another host's, or minted before the ledger existed), a
@@ -233,32 +278,62 @@ func TestGroomRevokesSupersededOnlyAfterGrace(t *testing.T) {
 	)
 	f.mu.Unlock()
 
-	n, err := c.Groom(context.Background())
-	if err != nil || n != 0 || len(f.deleted) != 0 {
-		t.Fatalf("inside grace: n=%d err=%v deleted=%v, want nothing revoked", n, err, f.deleted)
+	got, err := c.Retire(context.Background(), "deploy", "gh:o/site")
+	if err != nil {
+		t.Fatalf("retire: %v", err)
 	}
-
-	*clock = clock.Add(cfSupersedeGrace + time.Minute)
-	n, err = c.Groom(context.Background())
-	if err != nil || n != 1 {
-		t.Fatalf("after grace: n=%d err=%v, want 1", n, err)
+	if len(got) != 1 || got[0].ID != "id-1" || !got[0].Revoked {
+		t.Fatalf("retired = %+v, want id-1 revoked", got)
 	}
 	if len(f.deleted) != 1 || f.deleted[0] != "id-1" {
 		t.Fatalf("deleted = %v, want [id-1] only", f.deleted)
 	}
 	es, _ := l.Entries("")
-	if len(es) != 1 || es[0].ID != "id-2" {
-		t.Fatalf("ledger after groom = %+v, want only id-2", es)
+	if len(es) != 2 || es[0].ID != "id-2" || es[1].ID != "id-3" {
+		t.Fatalf("ledger after retire = %+v, want id-2 (other consumer) and id-3 (newest)", es)
+	}
+
+	// Retiring again, or a consumer with one token, revokes nothing.
+	for _, cons := range []string{"gh:o/site", "gh:o/pos", "gh:o/unknown"} {
+		if got, err := c.Retire(context.Background(), "deploy", cons); err != nil || len(got) != 0 {
+			t.Fatalf("retire %s: %+v, %v; want nothing", cons, got, err)
+		}
+	}
+	if len(f.deleted) != 1 {
+		t.Fatalf("deleted = %v, want still only id-1", f.deleted)
+	}
+}
+
+func TestRetireValidates(t *testing.T) {
+	c, _, _, _ := newLongLived(t, 2160*time.Hour)
+	if _, err := c.Retire(context.Background(), "nope", "gh:o/r"); err == nil {
+		t.Error("want error for unknown scope")
+	}
+	if _, err := c.Retire(context.Background(), "deploy", "bad consumer"); err == nil {
+		t.Error("want error for invalid consumer")
+	}
+}
+
+func TestGroomDropsRetiredEntryAlreadyGone(t *testing.T) {
+	c, _, l, clock := newLongLived(t, 2160*time.Hour)
+	past := clock.Add(-time.Hour)
+	rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "id-a", Name: "wicket-cf-ci-deploy-1", IssuedAt: past}, &past)
+	// Not live and list complete: dropped (already gone).
+	if _, err := c.Groom(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := l.Entries(""); len(es) != 0 {
+		t.Fatalf("ledger = %+v, want the gone entry dropped", es)
 	}
 }
 
 func TestGroomNeverRevokesLedgerIDWhoseLiveNameDiffers(t *testing.T) {
 	c, f, l, clock := newLongLived(t, 2160*time.Hour)
 	past := clock.Add(-time.Hour)
-	// A ledger entry whose id now belongs to a token that is not the one
-	// wicket minted (renamed, or a forged ledger): never delete it.
-	l.Record(LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "minter", Name: "wicket-cf-ci-deploy-1", IssuedAt: past.Add(-time.Hour)}, 0)
-	l.Record(LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "x", Name: "wicket-cf-ci-deploy-2", IssuedAt: past}, 0)
+	// A retired ledger entry whose id now belongs to a token that is not the
+	// one wicket minted (renamed, or a forged ledger): never delete it.
+	rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "minter", Name: "wicket-cf-ci-deploy-1", IssuedAt: past.Add(-time.Hour)}, &past)
+	rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "x", Name: "wicket-cf-ci-deploy-2", IssuedAt: past}, nil)
 	f.live = []cfTokenMeta{{ID: "minter", Name: "token-creator", Status: "active"}}
 
 	if _, err := c.Groom(context.Background()); err != nil {
@@ -277,7 +352,7 @@ func TestGroomNeverRevokesLedgerIDWhoseLiveNameDiffers(t *testing.T) {
 
 func TestGroomKeepsLedgerEntriesWhenListIncomplete(t *testing.T) {
 	c, f, l, clock := newLongLived(t, 2160*time.Hour)
-	l.Record(LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "unseen", Name: "wicket-cf-ci-deploy-1", IssuedAt: clock.Add(-48 * time.Hour)}, 0)
+	rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", ID: "unseen", Name: "wicket-cf-ci-deploy-1", IssuedAt: clock.Add(-48 * time.Hour)}, nil)
 	f.partial = true
 	if _, err := c.Groom(context.Background()); err != nil {
 		t.Fatal(err)
@@ -290,8 +365,9 @@ func TestGroomKeepsLedgerEntriesWhenListIncomplete(t *testing.T) {
 func TestGroomOnlyTouchesItsOwnProvidersLedgerEntries(t *testing.T) {
 	c, f, l, clock := newLongLived(t, 2160*time.Hour)
 	name := "wicket-other-deploy-1"
-	l.Record(LedgerEntry{Provider: "other", Scope: "deploy", ID: "o1", Name: name, IssuedAt: clock.Add(-48 * time.Hour)}, 0)
-	l.Record(LedgerEntry{Provider: "other", Scope: "deploy", ID: "o2", Name: "wicket-other-deploy-2", IssuedAt: clock.Add(-47 * time.Hour)}, 0)
+	past := clock.Add(-time.Hour)
+	rec(t, l, LedgerEntry{Provider: "other", Scope: "deploy", ID: "o1", Name: name, IssuedAt: clock.Add(-48 * time.Hour)}, &past)
+	rec(t, l, LedgerEntry{Provider: "other", Scope: "deploy", ID: "o2", Name: "wicket-other-deploy-2", IssuedAt: clock.Add(-47 * time.Hour)}, nil)
 	f.live = []cfTokenMeta{{ID: "o1", Name: name, Status: "active", ExpiresOn: clock.Add(time.Hour * 1000).Format(time.RFC3339)}}
 	if _, err := c.Groom(context.Background()); err != nil {
 		t.Fatal(err)
@@ -323,11 +399,45 @@ func TestLongLivedMintRevokedWhenLedgerWriteFails(t *testing.T) {
 	}
 }
 
+// Review D2: a mint with no id must not be handed out and must leave the
+// ledger exactly as it was (no "" entry, the earlier token untouched).
 func TestLongLivedMintWithoutIDIsNotHandedOut(t *testing.T) {
-	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	c, f, l, _ := newLongLived(t, 2160*time.Hour)
+	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err != nil {
+		t.Fatal(err)
+	}
 	f.noID = true
 	if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err == nil {
 		t.Fatal("want an error when Cloudflare returns no token id")
+	}
+	es, _ := l.Entries("")
+	if len(es) != 1 || es[0].ID != "id-1" || es[0].RevokeAfter != nil {
+		t.Fatalf("ledger = %+v, want only id-1, not retired", es)
+	}
+}
+
+// Review D3: concurrent long-lived mints are serialized and each recorded.
+func TestConcurrentLongLivedMintsAreAllRecorded(t *testing.T) {
+	c, _, l, _ := newLongLived(t, 2160*time.Hour)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.GetToken(context.Background(), "deploy", longOpt()); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	es, _ := l.Entries("")
+	if len(es) != 8 {
+		t.Fatalf("ledger has %d entries, want 8", len(es))
+	}
+	for _, e := range es {
+		if e.RevokeAfter != nil {
+			t.Fatalf("entry %+v retired by a concurrent mint", e)
+		}
 	}
 }
 

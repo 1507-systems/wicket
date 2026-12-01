@@ -1,7 +1,7 @@
 // Package main is the CLI entry point for wicket, a credential broker daemon.
 // The wicket binary acts as both the daemon and the client. The first argument
 // determines the subcommand: start, stop, status, get, lock, unlock, reload,
-// audit, providers, version.
+// retire, audit, providers, version.
 package main
 
 import (
@@ -52,6 +52,8 @@ func main() {
 		cmdUnlock()
 	case "reload":
 		cmdReload()
+	case "retire":
+		cmdRetire()
 	case "audit":
 		cmdAudit()
 	case "providers":
@@ -86,9 +88,12 @@ Usage:
   wicket status                     Show daemon status
   wicket get <provider>/<scope>     Request a scoped token (token printed to stdout)
       [--ttl D]                     ...with a TTL shorter than the provider default
-      [--long-lived]                ...minting a long-lived (>24h, max 90d) Cloudflare
-                                    token for a standing secret; supersedes this host's
-                                    previous one for the scope (revoked after 24h)
+      [--long-lived --consumer NAME] ...minting a long-lived (>24h, max 90d) Cloudflare
+                                    token for ONE standing secret (e.g. gh:OWNER/REPO);
+                                    nothing is revoked until you run 'wicket retire'
+  wicket retire <provider>/<scope> --consumer NAME
+                                    After pushing the newest long-lived token to NAME,
+                                    revoke the older ones this host minted for NAME
   wicket lock                       Immediately lock the daemon
   wicket unlock                     Unlock the daemon (re-reads coffer if it was locked)
   wicket reload                     Re-read config.yaml + coffer in place (requires unlocked)
@@ -231,6 +236,61 @@ func cmdGet() {
 
 	// Print ONLY the token to stdout (for $() capture)
 	fmt.Print(resp.Token)
+	if resp.Type == "long-lived" {
+		// stderr only: stdout stays exactly the token for $() capture.
+		exp := "unknown"
+		if resp.ExpiresAt != nil {
+			exp = resp.ExpiresAt.Format("2006-01-02")
+		}
+		fmt.Fprintf(os.Stderr, "\nwicket: long-lived token for consumer %v (expires %s). Nothing was revoked.\n"+
+			"wicket: once this value is in that consumer, revoke this host's older ones for it with:\n"+
+			"wicket:   wicket retire %s/%s --consumer %v\n",
+			opts["consumer"], exp, providerName, scope, opts["consumer"])
+	}
+}
+
+// cmdRetire retires the older long-lived tokens for one consumer.
+func cmdRetire() {
+	target, opts, err := parseGetArgs(os.Args[2:])
+	if err != nil {
+		fatal("%v", err)
+	}
+	consumer, _ := opts["consumer"].(string)
+	if consumer == "" || len(opts) != 1 {
+		fatal("usage: wicket retire <provider>/<scope> --consumer NAME")
+	}
+	parts := strings.SplitN(target, "/", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		fatal("invalid format: expected <provider>/<scope>, got %q", target)
+	}
+	client := protocol.NewClient(config.DefaultSocketPath())
+	client.Timeout = protocol.LoadTimeout
+	raw, err := client.SendAndCheck(&protocol.Request{
+		Action: "retire", Provider: parts[0], Scope: parts[1],
+		Options: map[string]any{protocol.RetireRequestConsumer: consumer},
+	})
+	if err != nil {
+		if strings.Contains(err.Error(), protocol.ErrLocked) {
+			fmt.Fprintf(os.Stderr, "wicket: daemon is locked; run 'wicket unlock' first\n")
+			os.Exit(2)
+		}
+		fatal("retire failed: %v", err)
+	}
+	var resp protocol.RetireResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		fatal("could not parse response: %v", err)
+	}
+	if len(resp.Retired) == 0 {
+		fmt.Println("nothing to retire: this host holds at most one long-lived token for that consumer")
+		return
+	}
+	for _, t := range resp.Retired {
+		state := "revoked"
+		if !t.Revoked {
+			state = "retired, revoke pending (hourly groom retries)"
+		}
+		fmt.Printf("%s  %s  %s\n", t.ID, t.Name, state)
+	}
 }
 
 // parseGetArgs parses `get [--long-lived] [--ttl DURATION] <provider>/<scope>`
@@ -243,7 +303,7 @@ func cmdGet() {
 //	              period. Without it, long-TTL scopes refuse to mint.
 //	--ttl D       ask for a shorter TTL than the provider default.
 func parseGetArgs(args []string) (string, map[string]any, error) {
-	const usage = "usage: wicket get [--long-lived] [--ttl DURATION] <provider>/<scope>"
+	const usage = "usage: wicket get [--long-lived --consumer NAME] [--ttl DURATION] <provider>/<scope>"
 	var target string
 	var opts map[string]any
 	set := func(k string, v any) {
@@ -257,6 +317,14 @@ func parseGetArgs(args []string) (string, map[string]any, error) {
 		switch {
 		case a == "--long-lived":
 			set("long_lived", true)
+		case a == "--consumer":
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("--consumer requires a name (e.g. gh:OWNER/REPO)\n%s", usage)
+			}
+			set("consumer", args[i+1])
+			i++
+		case strings.HasPrefix(a, "--consumer="):
+			set("consumer", strings.TrimPrefix(a, "--consumer="))
 		case a == "--ttl":
 			if i+1 >= len(args) {
 				return "", nil, fmt.Errorf("--ttl requires a duration (e.g. 15m)\n%s", usage)
