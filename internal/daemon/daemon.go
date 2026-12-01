@@ -1010,6 +1010,7 @@ func (d *Daemon) handleTokens(conn net.Conn, req *protocol.Request, peer *PeerIn
 	for _, t := range list {
 		resp.Tokens = append(resp.Tokens, protocol.TokenMeta{
 			ID: t.ID, Name: t.Name, Status: t.Status, ExpiresOn: t.ExpiresOn,
+			IssuedOn: t.IssuedOn, ModifiedOn: t.ModifiedOn, LastUsedOn: t.LastUsedOn,
 			Ledgered: t.Ledgered, Consumer: t.Consumer, Retired: t.Retired,
 		})
 	}

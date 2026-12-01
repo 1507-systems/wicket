@@ -413,6 +413,10 @@ func (c *Cloudflare) Retire(ctx context.Context, scope, consumer string) ([]Reti
 // TokenInfo is a token's metadata from Cloudflare's list (never a value).
 type TokenInfo struct {
 	ID, Name, Status, ExpiresOn string
+	// IssuedOn, ModifiedOn and LastUsedOn are Cloudflare's own timestamps
+	// (RFC 3339, empty when Cloudflare omits them). LastUsedOn is empty for a
+	// token that has never been used. Used to find idle tokens before cleanup.
+	IssuedOn, ModifiedOn, LastUsedOn string
 	// Consumer is set when this daemon's ledger holds the token.
 	Consumer string
 	Ledgered bool
@@ -445,7 +449,8 @@ func (c *Cloudflare) ListTokens(ctx context.Context) ([]TokenInfo, bool, error) 
 	}
 	out := make([]TokenInfo, 0, len(tokens))
 	for _, t := range tokens {
-		ti := TokenInfo{ID: t.ID, Name: t.Name, Status: t.Status, ExpiresOn: t.ExpiresOn}
+		ti := TokenInfo{ID: t.ID, Name: t.Name, Status: t.Status, ExpiresOn: t.ExpiresOn,
+			IssuedOn: t.IssuedOn, ModifiedOn: t.ModifiedOn, LastUsedOn: t.LastUsedOn}
 		if e, ok := byID[t.ID]; ok && e.Name == t.Name {
 			ti.Ledgered, ti.Consumer, ti.Retired = true, e.Consumer, e.RevokeAfter != nil
 		}
@@ -539,6 +544,10 @@ type cfTokenMeta struct {
 	Name      string `json:"name"`
 	Status    string `json:"status"`
 	ExpiresOn string `json:"expires_on"`
+	// Metadata timestamps, passed through by ListTokens only.
+	IssuedOn   string `json:"issued_on"`
+	ModifiedOn string `json:"modified_on"`
+	LastUsedOn string `json:"last_used_on"`
 }
 
 // listTokens returns the meta-token owner's tokens and whether the list is

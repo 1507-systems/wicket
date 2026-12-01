@@ -46,9 +46,14 @@ type TokenMeta struct {
 	Name      string `json:"name"`
 	Status    string `json:"status"`
 	ExpiresOn string `json:"expires_on,omitempty"`
-	Ledgered  bool   `json:"ledgered,omitempty"`
-	Consumer  string `json:"consumer,omitempty"`
-	Retired   bool   `json:"retired,omitempty"`
+	// IssuedOn, ModifiedOn and LastUsedOn come from Cloudflare's token list.
+	// LastUsedOn is omitted when the token has never been used.
+	IssuedOn   string `json:"issued_on,omitempty"`
+	ModifiedOn string `json:"modified_on,omitempty"`
+	LastUsedOn string `json:"last_used_on,omitempty"`
+	Ledgered   bool   `json:"ledgered,omitempty"`
+	Consumer   string `json:"consumer,omitempty"`
+	Retired    bool   `json:"retired,omitempty"`
 }
 
 // TokensResponse is returned by the "tokens" action.

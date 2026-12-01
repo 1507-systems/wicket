@@ -484,6 +484,30 @@ func TestListTokensMarksLedgeredAndMintsNothing(t *testing.T) {
 	}
 }
 
+// ListTokens passes Cloudflare's issued/modified/last-used timestamps through
+// so idle tokens can be found before a cleanup; a never-used token keeps an
+// empty LastUsedOn.
+func TestListTokensPassesTimestamps(t *testing.T) {
+	c, f, _, _ := newLongLived(t, 2160*time.Hour)
+	f.mu.Lock()
+	f.live = append(f.live,
+		cfTokenMeta{ID: "used", Name: "a", Status: "active", IssuedOn: "2026-01-01T00:00:00Z",
+			ModifiedOn: "2026-01-02T00:00:00Z", LastUsedOn: "2026-11-30T12:00:00Z"},
+		cfTokenMeta{ID: "idle", Name: "b", Status: "active", IssuedOn: "2026-02-01T00:00:00Z"})
+	f.mu.Unlock()
+	list, _, err := c.ListTokens(context.Background())
+	if err != nil || len(list) != 2 {
+		t.Fatalf("list = %+v err=%v", list, err)
+	}
+	if list[0].LastUsedOn != "2026-11-30T12:00:00Z" || list[0].IssuedOn != "2026-01-01T00:00:00Z" ||
+		list[0].ModifiedOn != "2026-01-02T00:00:00Z" {
+		t.Fatalf("timestamps not passed through: %+v", list[0])
+	}
+	if list[1].LastUsedOn != "" || list[1].IssuedOn != "2026-02-01T00:00:00Z" {
+		t.Fatalf("never-used token wrong: %+v", list[1])
+	}
+}
+
 // A long-lived mint recorded after a groom took its token list (so the new
 // token is absent from that list) must not be dropped from the ledger as
 // "already gone": the pushed token would become untracked and a later retire

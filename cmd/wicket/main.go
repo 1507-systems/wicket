@@ -98,7 +98,7 @@ Usage:
                                     After pushing the newest long-lived token to NAME,
                                     revoke the older ones this host minted for NAME
   wicket tokens <provider> [--json] List the Cloudflare user tokens the provider's root
-                                    credential sees (ids, names, expiry; never values;
+                                    credential sees (ids, names, expiry, last used; never values;
                                     mints nothing). Counts against the ~50-token cap
   wicket lock                       Immediately lock the daemon
   wicket unlock                     Unlock the daemon (re-reads coffer if it was locked)
@@ -343,7 +343,11 @@ func cmdTokens() {
 				mark += " retired"
 			}
 		}
-		fmt.Printf("%s  %-8s  %-25s  %s%s\n", t.ID, t.Status, t.ExpiresOn, t.Name, mark)
+		used := t.LastUsedOn
+		if used == "" {
+			used = "never-used"
+		}
+		fmt.Printf("%s  %-8s  %-25s  %-25s  %s%s\n", t.ID, t.Status, t.ExpiresOn, used, t.Name, mark)
 	}
 	more := ""
 	if !resp.Complete {
