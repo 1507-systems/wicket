@@ -58,6 +58,30 @@ func TestRevokeByIDGuards(t *testing.T) {
 			}},
 		{name: "bad last_used", id: idA, tokName: "old-a", want: "unreadable last_used_on",
 			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) { f.live[0].LastUsedOn = "yesterday" }},
+		{name: "future last_used", id: idA, tokName: "old-a", want: "something still holds it",
+			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) { f.live[0].LastUsedOn = "2026-12-05T00:00:00Z" }},
+		{name: "issued recently", id: idA, tokName: "old-a", want: "too new",
+			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) {
+				f.live[0].LastUsedOn = ""
+				f.live[0].IssuedOn = "2026-12-01T06:00:00Z"
+			}},
+		{name: "another host's minter", id: idA, tokName: "old-a", want: "token minter",
+			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) {
+				var p cfPolicyMeta
+				p.PermissionGroups = append(p.PermissionGroups, struct {
+					ID   string `json:"id"`
+					Name string `json:"name"`
+				}{ID: "x", Name: "API Tokens Write"})
+				f.live[0].Policies = []cfPolicyMeta{p}
+			}},
+		{name: "retired, grace not over", id: idA, tokName: "old-a", want: "grace runs until",
+			setup: func(_ *fakeCF, l *Ledger, t *testing.T) {
+				after := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+				rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", Consumer: "gh:o/r", ID: idA, Name: "old-a",
+					IssuedAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}, &after)
+			}},
+		{name: "list fails", id: idA, tokName: "old-a", want: "could not list",
+			setup: func(f *fakeCF, _ *Ledger, _ *testing.T) { f.failList = true }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -88,5 +112,29 @@ func TestRevokeByIDNeverUsedIsAllowed(t *testing.T) {
 	}
 	if len(f.deleted) != 1 {
 		t.Fatalf("deleted = %v", f.deleted)
+	}
+}
+
+func TestRevokeByIDRetiredPastGraceIsAllowed(t *testing.T) {
+	c, f, l := newRevokeFixture(t)
+	after := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	rec(t, l, LedgerEntry{Provider: "cf-ci", Scope: "deploy", Consumer: "gh:o/r", ID: idA, Name: "old-a",
+		IssuedAt: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}, &after)
+	if err := c.RevokeByID(context.Background(), idA, "old-a"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.deleted) != 1 {
+		t.Fatalf("deleted = %v", f.deleted)
+	}
+}
+
+func TestRevokeByIDFailsWhenStillListed(t *testing.T) {
+	c, f, _ := newRevokeFixture(t)
+	f.mu.Lock()
+	f.ignoreDelete = true
+	f.mu.Unlock()
+	err := c.RevokeByID(context.Background(), idA, "old-a")
+	if err == nil || !strings.Contains(err.Error(), "still listed") {
+		t.Fatalf("err = %v, want still listed", err)
 	}
 }

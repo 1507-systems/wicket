@@ -548,6 +548,16 @@ type cfTokenMeta struct {
 	IssuedOn   string `json:"issued_on"`
 	ModifiedOn string `json:"modified_on"`
 	LastUsedOn string `json:"last_used_on"`
+	// Policies is read only by RevokeByID, to recognise a minter on any host.
+	Policies []cfPolicyMeta `json:"policies,omitempty"`
+}
+
+// cfPolicyMeta is the part of a listed token's policy RevokeByID inspects.
+type cfPolicyMeta struct {
+	PermissionGroups []struct {
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"permission_groups"`
 }
 
 // listTokens returns the meta-token owner's tokens and whether the list is

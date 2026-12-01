@@ -6,9 +6,9 @@
 ### `wicket revoke <provider> --id ID --name NAME`
 
 - The ~17 year-long wicket-* tokens and other tokens that predate the long-lived ledger can never be groomed or retired, and the only other way to revoke them was reading the minter from coffer directly (blocked for agents by design). This adds one guarded, audited revoke by id.
-- Guards (all fail closed): 32-hex id; NAME must equal the token's current Cloudflare name; refuses the root credential's own token (found with `/user/tokens/verify`); refuses a ledger token that is not retired (use `wicket retire`); refuses a token Cloudflare saw in use in the last 24h; re-reads the list after the delete and fails if the token is still there.
+- Guards (all fail closed): 32-hex id; NAME must equal the token's current Cloudflare name; refuses the root credential's own token (found with `/user/tokens/verify`) and any token holding an "API Tokens" permission (another host's minter); refuses a ledger token that is not retired (use `wicket retire`) or whose retire grace has not passed; refuses a token Cloudflare saw in use, or that was issued, in the last 24h; re-reads the list after the delete and fails if the token is still there.
 - It does not prove a token has no consumers. That proof is the operator's job (GitHub Actions secrets, Worker secrets, launchd, coffer, Cortex) before running it.
-- Audit: action `revoke`, the token id only (a malformed caller-supplied id is not logged).
+- Audit: action `revoke`; `token_ids` holds the id only when it is well formed. A refusal's error text (quoted with %q, so no newlines) can repeat the caller's id and name and the token's real name; never a value.
 
 ### `wicket tokens` shows last used, issued and modified times
 

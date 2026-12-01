@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -31,11 +32,14 @@ func ValidTokenID(s string) bool { return tokenIDRE.MatchString(s) }
 //   - id must be a 32-hex token id and name must equal the token's current
 //     Cloudflare name exactly (an id typo cannot hit a different token);
 //   - the root credential's own token (the minter) is refused, checked with
-//     /user/tokens/verify;
+//     /user/tokens/verify, and so is ANY token holding an "API Tokens"
+//     permission (another host's minter, or a hand-made token creator);
 //   - a token in this daemon's ledger that is not retired is refused (use
 //     'wicket retire');
-//   - a token Cloudflare reports as used inside RevokeRecentUseWindow is
-//     refused.
+//   - a token Cloudflare reports as used, or that was issued, inside
+//     RevokeRecentUseWindow is refused (a fresh token may simply not have
+//     been used yet);
+//   - a retired ledger token is refused until its retire grace has passed.
 //
 // After the delete the list is read again; the token must be gone.
 func (c *Cloudflare) RevokeByID(ctx context.Context, id, name string) error {
@@ -78,6 +82,23 @@ func (c *Cloudflare) RevokeByID(ctx context.Context, id, name string) error {
 	if target.Name != name {
 		return fmt.Errorf("token %s is named %q, not %q: refusing", id, target.Name, name)
 	}
+	for _, p := range target.Policies {
+		for _, g := range p.PermissionGroups {
+			if strings.Contains(strings.ToLower(g.Name), "api tokens") {
+				return fmt.Errorf("token %s holds the %q permission (a token minter): refusing", id, g.Name)
+			}
+		}
+	}
+	if target.IssuedOn != "" {
+		issued, perr := time.Parse(time.RFC3339, target.IssuedOn)
+		if perr != nil {
+			return fmt.Errorf("token %s has an unreadable issued_on %q, refusing", id, target.IssuedOn)
+		}
+		if c.now().Sub(issued) < RevokeRecentUseWindow {
+			return fmt.Errorf("token %s was issued at %s (inside %s): too new to prove unused, refusing",
+				id, target.IssuedOn, RevokeRecentUseWindow)
+		}
+	}
 	if target.LastUsedOn != "" {
 		used, perr := time.Parse(time.RFC3339, target.LastUsedOn)
 		if perr != nil {
@@ -94,8 +115,14 @@ func (c *Cloudflare) RevokeByID(ctx context.Context, id, name string) error {
 			return fmt.Errorf("could not read the long-lived ledger, refusing: %w", lerr)
 		}
 		for _, e := range es {
-			if e.ID == id && e.RevokeAfter == nil {
+			if e.ID != id {
+				continue
+			}
+			if e.RevokeAfter == nil {
 				return fmt.Errorf("token %s is in the long-lived ledger for consumer %q and not retired: use 'wicket retire'", id, e.Consumer)
+			}
+			if c.now().Before(*e.RevokeAfter) {
+				return fmt.Errorf("token %s is retired but its grace runs until %s: the groom revokes it then", id, e.RevokeAfter.UTC().Format(time.RFC3339))
 			}
 		}
 	}
