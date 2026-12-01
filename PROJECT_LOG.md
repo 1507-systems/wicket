@@ -7,7 +7,8 @@
 
 - Since #33 (2026-11-21, pin 5874894) reload re-reads and validates `config.yaml` and swaps the provider map atomically, keeping the old one on a parse/validation error. That already applied scope edits on an existing provider, but the CLI printed only `N providers loaded`, so a scope change looked like a no-op.
 - Evidence (Verve, 2026-11-30): the 20:33:42 reload loaded `cloudflare` with the new `email-routing-probe` scope; the daemon was still restarted 26 s later because nothing said the scope had landed, and Cortex issue 204d4ea2 recorded it as a recurrence.
-- Reload now returns `providers_changed`, `scopes_added` and `scopes_removed`; the CLI prints `changed: cloudflare (scopes +email-routing-probe)`, or `no provider config changes since the last load` when nothing changed.
+- Reload now returns `providers_changed`, `scopes_added`, `scopes_removed` and `scopes_edited`; the CLI prints `changed: cloudflare (scopes +email-routing-probe)` (`~name` for a scope whose definition changed, `(settings)` for a non-scope provider edit), or `no provider config changes since the last load` when nothing changed.
+- The response always carries `config_diff: true`; the CLI says "no provider config changes" only when it is present, so a new CLI talking to an old daemon (binary swapped, daemon not yet restarted) says the daemon predates change reporting instead of falsely claiming nothing changed (review finding on #35).
 - Tests: scope add/remove on an existing cloudflare provider (applied, reported, its cache evicted, others kept), a non-scope edit, no-change, and an invalid config keeping the running scopes.
 
 ## 2026-11-07

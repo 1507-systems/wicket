@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/1507-systems/wicket/internal/protocol"
 )
 
 func TestParseProviderScope(t *testing.T) {
@@ -78,8 +80,28 @@ func TestScopeChangeSummary(t *testing.T) {
 		{nil, nil, " (settings)"},
 	}
 	for _, c := range cases {
-		if got := scopeChangeSummary(c.added, c.removed); got != c.want {
+		if got := scopeChangeSummary(c.added, c.removed, nil); got != c.want {
 			t.Errorf("scopeChangeSummary(%v, %v) = %q, want %q", c.added, c.removed, got, c.want)
 		}
+	}
+	if got := scopeChangeSummary(nil, nil, []string{"read"}); got != " (scopes ~read)" {
+		t.Errorf("edited scope summary = %q, want \" (scopes ~read)\"", got)
+	}
+}
+
+// An older daemon never sends config_diff; the CLI must not then claim
+// "no changes" (a real scope edit would be misreported).
+func TestNoChangeLine(t *testing.T) {
+	old := &protocol.ReloadResponse{Status: "reloaded", ProvidersLoaded: 3}
+	if got := noChangeLine(old); strings.HasPrefix(got, "no provider config changes") || got == "" {
+		t.Errorf("old daemon response: %q, want a does-not-report line", got)
+	}
+	cur := &protocol.ReloadResponse{Status: "reloaded", ProvidersLoaded: 3, ConfigDiff: true}
+	if got := noChangeLine(cur); !strings.HasPrefix(got, "no provider config changes") {
+		t.Errorf("current daemon, nothing changed: %q", got)
+	}
+	cur.ProvidersChanged = []string{"cf"}
+	if got := noChangeLine(cur); got != "" {
+		t.Errorf("changes reported but closing line = %q", got)
 	}
 }

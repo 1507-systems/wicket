@@ -348,15 +348,20 @@ Requires the daemon to be unlocked: if it's locked, reload returns
 `{"error": "...", "code": "LOCKED"}` rather than implicitly unlocking —
 `Lock` is a deliberate security boundary and "refresh my credentials" must
 not silently walk past it. Run `unlock` first. On success, responds with
-`{"status": "reloaded", "providers_loaded": N, "providers_added": [...], "providers_removed": [...], "providers_changed": [...], "scopes_added": {"provider": [...]}, "scopes_removed": {"provider": [...]}, "providers_skipped": [...]}`
+`{"status": "reloaded", "providers_loaded": N, "providers_added": [...], "providers_removed": [...], "providers_changed": [...], "scopes_added": {"provider": [...]}, "scopes_removed": {"provider": [...]}, "scopes_edited": {"provider": [...]}, "providers_skipped": [...], "config_diff": true}`
 (fields omitted when empty). Added/removed compare what is actually served
 before and after; `providers_changed` names providers served before and
 after whose config entry changed, with `scopes_added` / `scopes_removed`
-giving the scope names that came or went (added 2026-11-30: a scope edit
+giving the scope names that came or went and `scopes_edited` the scopes
+that kept their name but changed definition (added 2026-11-30: a scope edit
 used to apply with no output beyond a provider count, so it looked like a
 no-op and people restarted the daemon to be sure). The CLI prints these
 lines, and says "no provider config changes" when nothing changed, so a
-render that never reached `config.yaml` shows up as such; `providers_skipped` names configured providers whose
+render that never reached `config.yaml` shows up as such. `config_diff` is
+always true from a daemon that computes these lists; the CLI only prints
+"no provider config changes" when it is present, and otherwise says the
+running daemon predates change reporting (an old daemon still running after a
+binary swap); `providers_skipped` names configured providers whose
 credential is not in coffer yet, so "I added it but it isn't there" is
 visible in the CLI output. Cached tokens of a provider whose config changed
 or was removed are evicted. `lock` never waits: it flags the daemon locked

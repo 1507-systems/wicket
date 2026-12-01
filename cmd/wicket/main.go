@@ -329,25 +329,45 @@ func cmdReload() {
 		fmt.Fprintf(os.Stderr, "wicket: removed: %s\n", strings.Join(resp.ProvidersRemoved, ", "))
 	}
 	for _, name := range resp.ProvidersChanged {
-		fmt.Fprintf(os.Stderr, "wicket: changed: %s%s\n", name, scopeChangeSummary(resp.ScopesAdded[name], resp.ScopesRemoved[name]))
+		fmt.Fprintf(os.Stderr, "wicket: changed: %s%s\n", name, scopeChangeSummary(resp.ScopesAdded[name], resp.ScopesRemoved[name], resp.ScopesEdited[name]))
 	}
 	if len(resp.ProvidersSkipped) > 0 {
 		fmt.Fprintf(os.Stderr, "wicket: skipped, credential not in coffer: %s\n", strings.Join(resp.ProvidersSkipped, ", "))
 	}
-	if len(resp.ProvidersAdded) == 0 && len(resp.ProvidersRemoved) == 0 && len(resp.ProvidersChanged) == 0 {
-		fmt.Fprintf(os.Stderr, "wicket: no provider config changes since the last load (credentials re-read)\n")
+	if line := noChangeLine(&resp); line != "" {
+		fmt.Fprintf(os.Stderr, "wicket: %s\n", line)
 	}
 }
 
-// scopeChangeSummary renders " (scopes +a +b -c)" for a changed provider, or
-// "" when its scope names are the same (some other field changed).
-func scopeChangeSummary(added, removed []string) string {
+// noChangeLine returns the closing line when the reload reported no provider
+// added, removed or changed. It only claims "no changes" when the daemon said
+// it compared configs (config_diff); an older daemon, such as one still
+// running after `make install` swapped the binary but before the restart,
+// never sends that field, and a real scope edit must not then be reported as
+// "no changes".
+func noChangeLine(resp *protocol.ReloadResponse) string {
+	if len(resp.ProvidersAdded) > 0 || len(resp.ProvidersRemoved) > 0 || len(resp.ProvidersChanged) > 0 {
+		return ""
+	}
+	if !resp.ConfigDiff {
+		return "the running daemon does not report config changes (it predates this binary; restart it to get change reporting)"
+	}
+	return "no provider config changes since the last load (credentials re-read)"
+}
+
+// scopeChangeSummary renders " (scopes +a -b ~c)" for a changed provider
+// (+ added, - removed, ~ same name with an edited definition), or
+// " (settings)" when no scope changed (some other provider field did).
+func scopeChangeSummary(added, removed, edited []string) string {
 	var parts []string
 	for _, s := range added {
 		parts = append(parts, "+"+s)
 	}
 	for _, s := range removed {
 		parts = append(parts, "-"+s)
+	}
+	for _, s := range edited {
+		parts = append(parts, "~"+s)
 	}
 	if len(parts) == 0 {
 		return " (settings)"

@@ -1003,6 +1003,9 @@ type reloadResult struct {
 	// names that appeared in or left its config.yaml entry.
 	ScopesAdded   map[string][]string
 	ScopesRemoved map[string][]string
+	// ScopesEdited names, per changed provider, the scopes whose name stayed
+	// but whose definition (permissions, account IDs, repositories...) changed.
+	ScopesEdited map[string][]string
 }
 
 // errReloadConfig marks a reload that failed reading config.yaml (as opposed
@@ -1091,6 +1094,12 @@ func (d *Daemon) reloadDetailed() (reloadResult, error) {
 			}
 			res.ScopesRemoved[name] = rem
 		}
+		if ed := scopesEdited(oc.Scopes, nc.Scopes); len(ed) > 0 {
+			if res.ScopesEdited == nil {
+				res.ScopesEdited = make(map[string][]string)
+			}
+			res.ScopesEdited[name] = ed
+		}
 	}
 	sort.Strings(res.Added)
 	sort.Strings(res.Removed)
@@ -1098,7 +1107,7 @@ func (d *Daemon) reloadDetailed() (reloadResult, error) {
 	res.Skipped = skipped
 	slog.Info("reload complete", "providers_added", res.Added, "providers_removed", res.Removed,
 		"providers_changed", res.Changed, "scopes_added", res.ScopesAdded, "scopes_removed", res.ScopesRemoved,
-		"providers_skipped", res.Skipped)
+		"scopes_edited", res.ScopesEdited, "providers_skipped", res.Skipped)
 	return res, nil
 }
 
@@ -1118,6 +1127,19 @@ func scopeDiff(a, b map[string]config.ScopeConfig) []string {
 	var out []string
 	for name := range a {
 		if _, ok := b[name]; !ok {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// scopesEdited returns, sorted, the scope names present in both a and b
+// whose definitions differ.
+func scopesEdited(a, b map[string]config.ScopeConfig) []string {
+	var out []string
+	for name, av := range a {
+		if bv, ok := b[name]; ok && !reflect.DeepEqual(av, bv) {
 			out = append(out, name)
 		}
 	}
@@ -1186,7 +1208,9 @@ func (d *Daemon) handleReload(conn net.Conn) {
 		ProvidersChanged: res.Changed,
 		ScopesAdded:      res.ScopesAdded,
 		ScopesRemoved:    res.ScopesRemoved,
+		ScopesEdited:     res.ScopesEdited,
 		ProvidersSkipped: res.Skipped,
+		ConfigDiff:       true,
 	})
 }
 

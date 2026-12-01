@@ -794,6 +794,9 @@ func TestReloadAppliesAndReportsScopeChangesOnExistingProvider(t *testing.T) {
 	if raw["status"] != "reloaded" {
 		t.Fatalf("reload response = %v", raw)
 	}
+	if raw["config_diff"] != true {
+		t.Errorf("config_diff = %v, want true", raw["config_diff"])
+	}
 	if fmt.Sprint(raw["providers_changed"]) != "[cf]" {
 		t.Errorf("providers_changed = %v, want [cf]", raw["providers_changed"])
 	}
@@ -836,7 +839,7 @@ func TestReloadReportsSettingChangeAndNoChange(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}
-	if len(res.Changed)+len(res.Added)+len(res.Removed) != 0 || res.ScopesAdded != nil || res.ScopesRemoved != nil {
+	if len(res.Changed)+len(res.Added)+len(res.Removed) != 0 || res.ScopesAdded != nil || res.ScopesRemoved != nil || res.ScopesEdited != nil {
 		t.Errorf("unchanged config reported changes: %+v", res)
 	}
 
@@ -846,7 +849,11 @@ func TestReloadReportsSettingChangeAndNoChange(t *testing.T) {
 		t.Fatalf("reload: %v", err)
 	}
 	if fmt.Sprint(res.Changed) != "[cf]" || res.ScopesAdded != nil || res.ScopesRemoved != nil {
-		t.Errorf("account_id edit: %+v, want Changed [cf] with no scope diff", res)
+		t.Errorf("account_id edit: %+v, want Changed [cf] with no scopes added/removed", res)
+	}
+	// The scope kept its name but its account_ids changed: reported as edited.
+	if fmt.Sprint(res.ScopesEdited) != "map[cf:[read]]" {
+		t.Errorf("ScopesEdited = %v, want map[cf:[read]]", res.ScopesEdited)
 	}
 }
 

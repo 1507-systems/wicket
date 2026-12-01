@@ -102,7 +102,13 @@ type ReloadResponse struct {
 	// ProvidersChanged: still served, but their config.yaml entry changed
 	// (scopes, account IDs, credential path...) and the new one now applies.
 	ProvidersChanged []string            `json:"providers_changed,omitempty"`
-	ScopesAdded      map[string][]string `json:"scopes_added,omitempty"`      // provider -> scope names new in config.yaml
-	ScopesRemoved    map[string][]string `json:"scopes_removed,omitempty"`    // provider -> scope names gone from config.yaml
-	ProvidersSkipped []string            `json:"providers_skipped,omitempty"` // configured, credential not in coffer yet
+	ScopesAdded      map[string][]string `json:"scopes_added,omitempty"`   // provider -> scope names new in config.yaml
+	ScopesRemoved    map[string][]string `json:"scopes_removed,omitempty"` // provider -> scope names gone from config.yaml
+	ScopesEdited     map[string][]string `json:"scopes_edited,omitempty"`  // provider -> scope names kept but with a changed definition
+	// ConfigDiff is always true from a daemon that computes the change lists
+	// above. A daemon built before them never sends it, so the CLI can tell
+	// "nothing changed" from "this daemon does not report changes" (e.g. the
+	// binary was swapped but the old daemon is still running).
+	ConfigDiff       bool     `json:"config_diff"`
+	ProvidersSkipped []string `json:"providers_skipped,omitempty"` // configured, credential not in coffer yet
 }
