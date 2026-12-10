@@ -528,7 +528,35 @@ scopes:
       - account:workers_scripts:edit
       - account:workers_routes:edit
     account_ids: ["abc123"]
+  release-bucket:
+    permissions:
+      - 2efd5506f9c8494dacb1fa10a3e7d5b6   # Workers R2 Storage Bucket Item Write
+    r2_buckets: ["<ACCOUNT_ID>_default_my-bucket"]
 ```
+
+**`r2_buckets` (single-bucket R2 tokens).** Each entry is
+`<ACCOUNT_ID>_<JURISDICTION>_<BUCKET>`: the 32-hex account id, the bucket's
+jurisdiction (`default` for a bucket without one, else `eu` or `fedramp`), and
+the bucket name. Each becomes the resource
+`com.cloudflare.edge.r2.bucket.<entry>` in the token policy, so the token can
+touch that bucket and nothing else. Pair it with the bucket-level permission
+groups only (scope `com.cloudflare.edge.r2.bucket` in
+`/user/tokens/permission_groups`): Workers R2 Storage Bucket Item Write
+`2efd5506f9c8494dacb1fa10a3e7d5b6`, Bucket Item Read
+`6a018a9f2fc74eb6b293b0c548f38b39`. Config load refuses a malformed entry, a
+duplicate, and a scope that also sets `zone_ids` or `account_ids` (one policy
+grants every listed permission on every listed resource, so mixing would widen
+the token); put zone or account permissions in a separate scope.
+
+A bucket token works only through the **S3 API**
+(`https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>/<KEY>`, region `auto`,
+access key id = the token's id from `GET /user/tokens/verify`, secret access
+key = the lowercase hex SHA-256 of the token value). The REST object endpoint
+`/accounts/<ACCOUNT_ID>/r2/buckets/<BUCKET>/objects/<KEY>` answers 403 (code
+10000) for it: that endpoint needs the account-level R2 permission. Verified
+2026-12-09 with a Bucket Item Write token on one bucket: S3 PUT, overwrite, GET
+and DELETE on that bucket succeeded; S3 PUT to another bucket and ListBuckets
+were 403; every REST call was 403.
 
 ### Provider: GitHub
 

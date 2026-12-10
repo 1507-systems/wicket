@@ -83,6 +83,49 @@ type CloudflareScope struct {
 	Permissions []string // e.g., "zone:dns_records:edit"
 	ZoneIDs     []string // zone resource scoping
 	AccountIDs  []string // account resource scoping
+	// R2Buckets scopes the token to single R2 buckets, each written
+	// "<ACCOUNT_ID>_<JURISDICTION>_<BUCKET>" (jurisdiction "default" for a
+	// bucket without one). Use it with the bucket-level permission groups
+	// ("Workers R2 Storage Bucket Item Read/Write"). A scope with R2Buckets
+	// may not also carry ZoneIDs or AccountIDs (see ValidateCloudflareScope).
+	R2Buckets []string
+}
+
+// r2BucketRE matches one R2 bucket resource reference:
+// a 32-hex-digit account id, a jurisdiction, and an R2 bucket name (3-63
+// characters, lowercase letters, digits and hyphens, starting and ending
+// with a letter or digit).
+var r2BucketRE = regexp.MustCompile(`^[0-9a-f]{32}_(default|eu|fedramp)_[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
+
+// ValidR2Bucket reports whether s is a well-formed R2 bucket reference,
+// "<ACCOUNT_ID>_<JURISDICTION>_<BUCKET>".
+func ValidR2Bucket(s string) bool { return r2BucketRE.MatchString(s) }
+
+// ValidateCloudflareScope checks a scope's resource scoping. Today it only
+// constrains R2Buckets: every entry must be a valid bucket reference, there
+// must be no duplicates, and the scope may not mix bucket resources with zone
+// or account resources. Mixing is refused because a policy grants each of its
+// permission groups on every resource it lists: a bucket-only token must not
+// pick up a zone or an account by accident.
+func ValidateCloudflareScope(scope CloudflareScope) error {
+	if len(scope.R2Buckets) == 0 {
+		return nil
+	}
+	if len(scope.ZoneIDs) > 0 || len(scope.AccountIDs) > 0 {
+		return fmt.Errorf("r2_buckets cannot be combined with zone_ids or account_ids in one scope; use a separate scope")
+	}
+	seen := make(map[string]bool, len(scope.R2Buckets))
+	for _, b := range scope.R2Buckets {
+		if !ValidR2Bucket(b) {
+			return fmt.Errorf("r2_buckets entry %q is not <ACCOUNT_ID>_<JURISDICTION>_<BUCKET> "+
+				"(32 lowercase hex digits, default|eu|fedramp, a 3-63 character bucket name)", b)
+		}
+		if seen[b] {
+			return fmt.Errorf("r2_buckets entry %q is listed twice", b)
+		}
+		seen[b] = true
+	}
+	return nil
 }
 
 // Cloudflare exchanges a root meta-token for short-lived scoped tokens.
@@ -191,6 +234,12 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 
 	if !ok {
 		return nil, fmt.Errorf("scope %q not configured for cloudflare provider %q", scope, c.name)
+	}
+	// Config validation already refuses a bad scope; this keeps a provider
+	// built without config.Validate (tests, future callers) from minting a
+	// token whose resources are not what the scope says.
+	if err := ValidateCloudflareScope(scopeCfg); err != nil {
+		return nil, fmt.Errorf("scope %q of cloudflare provider %q: %w", scope, c.name, err)
 	}
 
 	// Allow TTL override via options, but only to SHORTEN the lifetime.
@@ -832,6 +881,12 @@ func buildCFPolicies(scope CloudflareScope) []map[string]any {
 	}
 	for _, accountID := range scope.AccountIDs {
 		resources["com.cloudflare.api.account."+accountID] = "*"
+	}
+	// One bucket each: com.cloudflare.edge.r2.bucket.<ACCOUNT>_<JURISDICTION>_<BUCKET>.
+	// See https://developers.cloudflare.com/r2/api/tokens/ ("Permission groups
+	// and resources"). ValidateCloudflareScope has already checked the format.
+	for _, bucket := range scope.R2Buckets {
+		resources["com.cloudflare.edge.r2.bucket."+bucket] = "*"
 	}
 
 	return []map[string]any{
