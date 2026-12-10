@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/1507-systems/wicket/internal/provider"
 )
 
 // DefaultConfigPath returns the default config file location:
@@ -98,6 +100,10 @@ type ScopeConfig struct {
 	Permissions []string `yaml:"permissions"`
 	ZoneIDs     []string `yaml:"zone_ids"`
 	AccountIDs  []string `yaml:"account_ids"`
+	// R2Buckets limits the token to single R2 buckets, each
+	// "<ACCOUNT_ID>_<JURISDICTION>_<BUCKET>" (jurisdiction "default" when the
+	// bucket has none). Not combinable with zone_ids/account_ids.
+	R2Buckets []string `yaml:"r2_buckets"`
 
 	// GitHub
 	GHPermissions map[string]string `yaml:"gh_permissions"`
@@ -218,6 +224,16 @@ func (c *Config) Validate() error {
 		case "cloudflare":
 			if p.RootCredential == "" {
 				return fmt.Errorf("provider %q: root_credential is required for cloudflare type", name)
+			}
+			for scopeName, sc := range p.Scopes {
+				if err := provider.ValidateCloudflareScope(provider.CloudflareScope{
+					Permissions: sc.Permissions,
+					ZoneIDs:     sc.ZoneIDs,
+					AccountIDs:  sc.AccountIDs,
+					R2Buckets:   sc.R2Buckets,
+				}); err != nil {
+					return fmt.Errorf("provider %q scope %q: %w", name, scopeName, err)
+				}
 			}
 		case "github":
 			if p.PrivateKey == "" {

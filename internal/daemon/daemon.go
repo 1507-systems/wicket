@@ -271,6 +271,7 @@ func (d *Daemon) initProvider(name string, pcfg config.ProviderConfig) (provider
 				Permissions: scopeCfg.Permissions,
 				ZoneIDs:     scopeCfg.ZoneIDs,
 				AccountIDs:  scopeCfg.AccountIDs,
+				R2Buckets:   scopeCfg.R2Buckets,
 			}
 		}
 		cf := provider.NewCloudflare(name, metaToken, pcfg.DefaultTTL.Duration, cfConfig)

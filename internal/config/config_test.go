@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -202,5 +203,49 @@ providers:
 	_, err := Load(cfgPath)
 	if err == nil {
 		t.Fatal("expected error for github without app_id, got nil")
+	}
+}
+
+func TestValidateCloudflareR2Buckets(t *testing.T) {
+	const acct = "1bc602ff7462b84393caf09302a19b29"
+	cases := []struct {
+		name   string
+		scope  string
+		wantOK bool
+	}{
+		{"valid bucket", "r2_buckets: [\"" + acct + "_default_ph-releases\"]", true},
+		{"no r2_buckets", "zone_ids: [\"*\"]", true},
+		{"bare bucket name", "r2_buckets: [\"ph-releases\"]", false},
+		{"bucket plus account", "r2_buckets: [\"" + acct + "_default_ph-releases\"]\n        account_ids: [\"" + acct + "\"]", false},
+		{"bucket plus zone", "r2_buckets: [\"" + acct + "_default_ph-releases\"]\n        zone_ids: [\"*\"]", false},
+	}
+	for _, tc := range cases {
+		dir := t.TempDir()
+		cfgPath := filepath.Join(dir, "config.yaml")
+		y := `
+coffer_path: ~/dev/coffer
+providers:
+  cf:
+    type: cloudflare
+    root_credential: cloudflare/token-creator
+    scopes:
+      s:
+        permissions: ["2efd5506f9c8494dacb1fa10a3e7d5b6"]
+        ` + tc.scope + "\n"
+		os.WriteFile(cfgPath, []byte(y), 0600)
+		cfg, err := Load(cfgPath)
+		if tc.wantOK {
+			if err != nil {
+				t.Errorf("%s: Load error %v", tc.name, err)
+				continue
+			}
+			if strings.Contains(tc.scope, "r2_buckets") {
+				if got := cfg.Providers["cf"].Scopes["s"].R2Buckets; len(got) != 1 || got[0] != acct+"_default_ph-releases" {
+					t.Errorf("%s: R2Buckets = %v", tc.name, got)
+				}
+			}
+		} else if err == nil {
+			t.Errorf("%s: Load accepted an invalid scope", tc.name)
+		}
 	}
 }

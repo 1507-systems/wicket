@@ -1,6 +1,15 @@
 <!-- summary: Local credential broker daemon — exchanges root secrets from Coffer for short-lived scoped tokens via Unix socket. -->
 # Wicket -- Project Log
 
+## 2026-12-09
+
+### Cloudflare scopes: `r2_buckets` for single-bucket R2 tokens
+
+- Needed for portal-helper's GitHub release job: a standing token that can write objects in R2 bucket `ph-releases` and nothing else. Scopes could only name zones and accounts, and the account-level R2 permission covers every bucket.
+- New scope key `r2_buckets: ["<ACCOUNT_ID>_<JURISDICTION>_<BUCKET>"]` (jurisdiction `default`, `eu` or `fedramp`), sent as resource `com.cloudflare.edge.r2.bucket.<entry>`. Strict format check at config load and again before a mint; duplicates refused; a scope may not mix `r2_buckets` with `zone_ids`/`account_ids` (one policy grants every listed permission on every listed resource). Scopes without the key build the same policy as before (test pins it).
+- Permission groups (from `GET /accounts/<1507>/tokens/permission_groups`, 2026-12-09): Bucket Item Write `2efd5506f9c8494dacb1fa10a3e7d5b6`, Bucket Item Read `6a018a9f2fc74eb6b293b0c548f38b39`, both scope `com.cloudflare.edge.r2.bucket`.
+- Live proof with this branch in a scratch daemon (own socket, own ledger, 15m tokens): a bucket-item-write token on `ph-releases` could S3 PUT, overwrite, GET and DELETE there; S3 PUT to another bucket and ListBuckets were 403. The REST object endpoint (`/accounts/.../r2/buckets/.../objects/...`) refuses it (403, code 10000): bucket tokens are S3-API only. See SPEC.md.
+
 ## 2026-12-01
 
 ### `wicket revoke <provider> --id ID --name NAME`
