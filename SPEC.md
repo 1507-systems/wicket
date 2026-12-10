@@ -547,6 +547,8 @@ groups only (scope `com.cloudflare.edge.r2.bucket` in
 duplicate, and a scope that also sets `zone_ids` or `account_ids` (one policy
 grants every listed permission on every listed resource, so mixing would widen
 the token); put zone or account permissions in a separate scope.
+A mint whose policy would carry no resources at all (no zone, account or
+bucket) is refused before any request to Cloudflare.
 
 A bucket token works only through the **S3 API**
 (`https://<ACCOUNT_ID>.r2.cloudflarestorage.com/<BUCKET>/<KEY>`, region `auto`,

@@ -290,6 +290,14 @@ func (c *Cloudflare) GetToken(ctx context.Context, scope string, opts map[string
 	// Build the token creation request body
 	// Cloudflare API expects policies with permission groups and resources
 	policies := buildCFPolicies(scopeCfg)
+	// Fail closed on a policy with no resources. Every configured scope names
+	// zones, accounts or R2 buckets; one that names none (a typo in a key, an
+	// empty list) must not reach Cloudflare, whose handling of an empty
+	// resource set is not ours to guess.
+	if res, _ := policies[0]["resources"].(map[string]string); len(res) == 0 {
+		return nil, fmt.Errorf("scope %q of cloudflare provider %q names no resources "+
+			"(zone_ids, account_ids or r2_buckets); refusing to mint", scope, c.name)
+	}
 
 	name := fmt.Sprintf("wicket-%s-%s-%d", c.name, scope, issuedAt.Unix())
 	body := map[string]any{

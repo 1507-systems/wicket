@@ -194,3 +194,22 @@ func TestGetTokenRefusesInvalidBucketScope(t *testing.T) {
 		t.Fatalf("GetToken error = %v, want a refusal", err)
 	}
 }
+
+// A scope that names no resources (an empty r2_buckets list, a misspelt key)
+// is refused before any network call instead of sending an empty resource set.
+func TestGetTokenRefusesScopeWithoutResources(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	c := NewCloudflare("cf", "meta-token", 15*time.Minute, CloudflareConfig{Scopes: map[string]CloudflareScope{
+		"empty": {Permissions: []string{"2efd5506f9c8494dacb1fa10a3e7d5b6"}, R2Buckets: []string{}},
+	}})
+	c.client = srv.Client()
+	c.apiBase = srv.URL
+	if _, err := c.GetToken(context.Background(), "empty", nil); err == nil || !strings.Contains(err.Error(), "names no resources") {
+		t.Fatalf("GetToken error = %v, want a refusal", err)
+	}
+}

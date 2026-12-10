@@ -15,7 +15,7 @@ import (
 // runs before any network call.
 func newTestCloudflare() *Cloudflare {
 	cfg := CloudflareConfig{Scopes: map[string]CloudflareScope{
-		"dns": {Permissions: []string{"zone:dns_records:edit"}},
+		"dns": {Permissions: []string{"zone:dns_records:edit"}, ZoneIDs: []string{"z1"}},
 	}}
 	return NewCloudflare("cf", "meta-token", 15*time.Minute, cfg)
 }
@@ -68,7 +68,7 @@ func newCloudflareAgainst(t *testing.T, handler http.Handler) (*Cloudflare, *htt
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	cfg := CloudflareConfig{Scopes: map[string]CloudflareScope{
-		"dns": {Permissions: []string{"zone:dns_records:edit"}},
+		"dns": {Permissions: []string{"zone:dns_records:edit"}, ZoneIDs: []string{"z1"}},
 	}}
 	c := NewCloudflare("cf", "meta-token", 15*time.Minute, cfg)
 	c.client = srv.Client()
